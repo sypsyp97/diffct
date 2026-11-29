@@ -27,6 +27,8 @@ SPECULATION_RULES = json.dumps({
             {'href_matches': '/*'},
             {'not': {'href_matches': '/*\\?(.+)'}},
             {'not': {'href_matches': ['/*/_sources/*', '/*/_static/*', '/*/_images/*', '/*.txt']}},
+            # Search results are replaced on every keystroke. The browser must not track them.
+            {'not': {'selector_matches': '.srch-item'}},
         ]},
         'eagerness': 'moderate',
     }],
