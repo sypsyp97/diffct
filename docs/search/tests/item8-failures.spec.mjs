@@ -4,7 +4,7 @@
 // retry, and never downloads the vision or audio encoders.
 import {
   test, expect, landingUI, typeQuery, stableSnapshot, statusText, expectPlainMessage, reference,
-  trackWorkers, sleep, TINY_MODEL,
+  trackWorkers, sleep, TINY_MODEL, isFailureMessage,
 } from './harness.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,12 +21,6 @@ const MORE = ['multi GPU', 'install CUDA', 'how do I reconstruct iteratively'];
 const LAST = MORE[MORE.length - 1];
 
 // ---- helpers ------------------------------------------------------------------------------
-
-/** The C1 failure message: semantic search failed, keyword results are still shown. */
-function isFailureMessage(text) {
-  return /semantic/i.test(text) && /keyword/i.test(text) && !/loading/i.test(text)
-    && /fail|not work|unavailable|could not|couldn.t|cannot|can.t|did not|didn.t|stopped|no longer/i.test(text);
-}
 
 function trackPageErrors(page) {
   const errors = [];
@@ -329,7 +323,7 @@ test.describe('C5: only the text model loads', () => {
   /** Wait until the load attempt creates a session or the host reports a failure. */
   async function loadSettles(ui, site) {
     await expect.poll(async () => site.probes('session').length > 0
-      || await ui.host.getAttribute('data-state') === 'error', { timeout: 30_000 }).toBe(true);
+      || isFailureMessage(await statusText(ui.host)), { timeout: 30_000 }).toBe(true);
     await sleep(2000);
   }
 

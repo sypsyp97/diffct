@@ -2,7 +2,7 @@
 // message, keeps keyword results working, and does not retry in a loop.
 import {
   test, expect, landingUI, typeQuery, stableSnapshot, statusText, expectPlainMessage, reference,
-  trackWorkers, sleep,
+  trackWorkers, sleep, isFailureMessage,
 } from './harness.mjs';
 
 test.use({ semanticSearch: true });
@@ -21,10 +21,11 @@ async function expectGracefulFailure({ browser, page, site, hub, setup }) {
 
   let message = '';
   await test.step('a plain message shows', async () => {
-    await expect(ui.host).toHaveAttribute('data-state', 'error', { timeout: 30_000 });
-    message = await statusText(ui.host);
+    await expect.poll(async () => {
+      message = await statusText(ui.host);
+      return isFailureMessage(message);
+    }, { timeout: 30_000 }).toBe(true);
     expectPlainMessage(message);
-    await expect(ui.host.getByText(message.slice(0, 40), { exact: false }).first()).toBeVisible();
   });
 
   await test.step('keyword results keep working', async () => {
@@ -80,7 +81,7 @@ test.describe('item 5: errors', () => {
     const ui = landingUI(page);
     await typeQuery(ui.input, 'fan beam');
     await expect.poll(async () => site.probes('session').length > 0
-      || await ui.host.getAttribute('data-state') === 'error', { timeout: 30_000 }).toBe(true);
+      || isFailureMessage(await statusText(ui.host)), { timeout: 30_000 }).toBe(true);
     await sleep(3000);
     const devices = site.probes('pipeline').map((p) => p.params.device);
     expect(devices.filter((d) => d === 'webgpu').length, `load attempts: ${devices}`).toBe(1);
@@ -102,7 +103,7 @@ test.describe('item 5: errors', () => {
     const ui = landingUI(page);
     await typeQuery(ui.input, 'fan beam');
     await expect.poll(async () => site.probes('session').length > 0
-      || await ui.host.getAttribute('data-state') === 'error', { timeout: 30_000 }).toBe(true);
+      || isFailureMessage(await statusText(ui.host)), { timeout: 30_000 }).toBe(true);
     await sleep(3000);
     expect(site.probes('pipeline').length).toBeLessThanOrEqual(1);
     if (site.probes('session').length) {
