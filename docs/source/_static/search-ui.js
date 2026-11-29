@@ -334,15 +334,18 @@ function attach({ input, host, mode, maxGroups }) {
     if (engine.indexError) {
       text = 'The search index is not available. Use the page search below.';
     } else if (engine.model === 'loading') {
-      // The byte count shows for a network download only. A start from the browser cache also
-      // reports bytes, but it takes about a second and is not a download.
+      // The size note shows when the weights come from the network: no earlier page load stored
+      // them, or the worker reports a download. A start from the browser cache also reports
+      // bytes, but it takes about a second and is not a download, so it shows no byte count.
+      const stored = readPrefs().loaded;
       text = 'Loading semantic search model';
-      if (engine.downloading) {
-        text += ` (\u2248${MODEL_MB} MB${readPrefs().loaded === false ? '' : ', one time'})`;
-        if (engine.total) text += `: ${mb(engine.loaded)} of ${mb(engine.total)} MB`;
+      if (engine.downloading || stored !== true) text += ` (\u2248${MODEL_MB} MB${stored === false ? '' : ', one time'})`;
+      if (engine.downloading && engine.total) {
+        text += `: ${mb(engine.loaded)} of ${mb(engine.total)} MB`;
+        progress.value = (100 * engine.loaded) / engine.total;
+      } else {
+        progress.removeAttribute('value');
       }
-      if (engine.downloading && engine.total) progress.value = (100 * engine.loaded) / engine.total;
-      else progress.removeAttribute('value');
     } else if (engine.model === 'off') {
       text = 'Keyword search is active. Semantic search matches meaning, also across languages, and runs in your browser after you enable it.';
       setActions('off', turnOn);
