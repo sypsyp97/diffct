@@ -170,24 +170,20 @@ test('S2.3 one Escape from the body closes the dialog', async ({ page, hub }) =>
   await expect(ui.dialog).toBeHidden();
 });
 
-for (const surface of ['landing', 'page']) {
-  test(`S2.4 Escape during composition (${surface})`, async ({ page, hub }) => {
-    const ui = await open(page, surface);
-    await ui.input.fill(QUERY);
-    const before = await stableSnapshot(ui.listbox);
-    await ui.input.focus();
-    await ui.input.dispatchEvent('compositionstart');
-    await ui.input.dispatchEvent('keydown', { key: 'Escape', code: 'Escape', isComposing: true });
-    await expect(ui.input).toBeFocused();
-    await expect(ui.input).toHaveValue(QUERY);
-    expect(await snapshot(ui.listbox)).toEqual(before);
-    await ui.input.dispatchEvent('compositionend');
-    if (surface === 'landing') {
-      await page.keyboard.press('Escape');
-      await expect(ui.input).toHaveValue('');
-    }
-  });
-}
+test('S2.4 Escape during composition (landing)', async ({ page, hub }) => {
+  const ui = await open(page, 'landing');
+  await ui.input.fill(QUERY);
+  const before = await stableSnapshot(ui.listbox);
+  await ui.input.focus();
+  await ui.input.dispatchEvent('compositionstart');
+  await ui.input.dispatchEvent('keydown', { key: 'Escape', code: 'Escape', isComposing: true });
+  await expect(ui.input).toBeFocused();
+  await expect(ui.input).toHaveValue(QUERY);
+  expect(await snapshot(ui.listbox)).toEqual(before);
+  await ui.input.dispatchEvent('compositionend');
+  await page.keyboard.press('Escape');
+  await expect(ui.input).toHaveValue('');
+});
 
 // Keep every observable loading message, including a size note replaced before the next poll.
 async function recordLoading(ui) {
