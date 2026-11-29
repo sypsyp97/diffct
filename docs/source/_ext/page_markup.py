@@ -6,6 +6,9 @@
 - Each page gets a ``description`` meta tag from its first paragraph.
 - Speculation rules let the browser prefetch a documentation page when the pointer rests on a
   link to it.
+- The color scheme is resolved in the head. The theme resolves the ``auto`` mode in a deferred
+  script, and its style sheet has no colors or borders for ``data-theme="auto"``. On a first
+  visit the first paint then had no borders, and every bordered element grew afterwards.
 """
 import html
 import json
@@ -28,6 +31,12 @@ SPECULATION_RULES = json.dumps({
         'eagerness': 'moderate',
     }],
 })
+
+# The same rule as the deferred theme script, which later writes the same value.
+RESOLVE_AUTO_THEME = (
+    "if (document.documentElement.dataset.theme === 'auto') document.documentElement.dataset.theme = "
+    "matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';"
+)
 
 _IMG = re.compile(r'<img\b[^>]*?\bsrc="[^"]*_images/([^"/]+)"[^>]*>')
 
@@ -78,4 +87,5 @@ def add_page_markup(app, pagename, templatename, context, doctree):
 
 def setup(app):
     app.connect('html-page-context', add_page_markup)
+    app.add_js_file(None, body=RESOLVE_AUTO_THEME)
     return {'parallel_read_safe': True, 'parallel_write_safe': True}
