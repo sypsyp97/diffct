@@ -36,6 +36,16 @@ export * from './transformers.min.js?real=1';
 const probe = (kind, params = {}) =>
   fetch(new URL('/__probe/' + kind + '?' + new URLSearchParams(params), self.location.href)).then((r) => r.text());
 const control = JSON.parse(await probe('init'));
+if (control.rejectWeightWrites) {
+  const put = Cache.prototype.put;
+  Cache.prototype.put = async function (request, response) {
+    const url = new URL(request instanceof Request ? request.url : request, self.location.href);
+    if (url.pathname.endsWith('.onnx') || url.pathname.endsWith('.onnx_data')) {
+      throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+    }
+    return put.call(this, request, response);
+  };
+}
 if (control.webgpu === 'absent') {
   Object.defineProperty(self.navigator, 'gpu', { value: undefined, configurable: true });
 } else if (control.webgpu === 'adapter') {

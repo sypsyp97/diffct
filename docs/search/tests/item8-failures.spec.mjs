@@ -326,10 +326,10 @@ test.describe('C5: only the text model loads', () => {
     .filter((r) => /vision|audio/i.test(r.file) && /\.onnx(_data)?$/.test(r.file))
     .map((r) => `${r.method} ${r.file}${r.range ? ` (Range: ${r.range})` : ''}`);
 
-  /** Wait until the load attempt ends: a session exists or the page left the loading state. */
+  /** Wait until the load attempt creates a session or the host reports a failure. */
   async function loadSettles(ui, site) {
     await expect.poll(async () => site.probes('session').length > 0
-      || (!/loading/i.test(await statusText(ui.host)) && (await statusText(ui.host)) !== ''), { timeout: 30_000 }).toBe(true);
+      || await ui.host.getAttribute('data-state') === 'error', { timeout: 30_000 }).toBe(true);
     await sleep(2000);
   }
 
