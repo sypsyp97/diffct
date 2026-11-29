@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const TINY_MODEL = path.join(HERE, 'fixtures', 'tiny-model');
 export const FULL_MODEL = process.env.FULL_MODEL === '1';
+export const WEIGHTS = ['onnx/model_quantized.onnx', 'onnx/model_quantized.onnx_data'];
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript',
@@ -36,6 +37,18 @@ export * from './transformers.min.js?real=1';
 const probe = (kind, params = {}) =>
   fetch(new URL('/__probe/' + kind + '?' + new URLSearchParams(params), self.location.href)).then((r) => r.text());
 const control = JSON.parse(await probe('init'));
+if (control.rejectWeightWrites) {
+  const put = Cache.prototype.put;
+  Cache.prototype.put = async function (request, response) {
+    const url = new URL(request instanceof Request ? request.url : request, self.location.href);
+    const file = ${JSON.stringify(WEIGHTS)}.find((name) => url.pathname.endsWith('/' + name));
+    if (file) {
+      await probe('rejected-write', { file });
+      throw new DOMException('Storage quota exceeded', 'QuotaExceededError');
+    }
+    return put.call(this, request, response);
+  };
+}
 if (control.webgpu === 'absent') {
   Object.defineProperty(self.navigator, 'gpu', { value: undefined, configurable: true });
 } else if (control.webgpu === 'adapter') {
@@ -122,6 +135,7 @@ export async function startServer(root) {
       if (delay) await sleep(delay);
       if (state.overlays.has(url.pathname)) {
         const o = state.overlays.get(url.pathname);
+        if (o.stream) return await o.stream(res);
         return send(200, o.body, o.type);
       }
       if (state.wrapper && url.pathname.endsWith('/_static/search/transformers.min.js') && !url.searchParams.has('real')) {
@@ -211,6 +225,7 @@ export class FakeHub extends EventEmitter {
   delay(file, ms) { this.rules.set(file, { ...(this.rules.get(file) || {}), delay: ms }); }
   /** Serve `body` (Buffer or string) for `file` instead of the fixture file. */
   serve(file, body) { this.rules.set(file, { ...(this.rules.get(file) || {}), body: Buffer.from(body) }); }
+  redirectDownload(file, url) { this.rules.set(file, { ...this.rules.get(file), redirect: url }); }
   clear() {
     for (const r of this.rules.values()) r.hold?.resolve();
     this.rules.clear();
@@ -244,6 +259,9 @@ export class FakeHub extends EventEmitter {
       if (rule.fail === 'abort') return await route.abort('internetdisconnected');
       if (typeof rule.fail === 'number') {
         return await route.fulfill({ status: rule.fail, headers: CORS, body: 'simulated failure' });
+      }
+      if (rule.redirect && !isMetadataProbe(entry)) {
+        return await route.fulfill({ status: 307, headers: { ...CORS, location: rule.redirect } });
       }
       const local = path.join(TINY_MODEL, file);
       if (!rule.body && (!m || !local.startsWith(TINY_MODEL) || !fs.existsSync(local))) {
@@ -284,8 +302,8 @@ export async function seedSemanticPreference(context) {
   });
 }
 
-export function enableSemanticButton(host) {
-  return host.getByRole('button', { name: 'Enable semantic search (about 377 MB)', exact: true });
+export function enableSemanticButton(host, includeHidden = false) {
+  return host.getByRole('button', { name: 'Enable semantic search (about 377 MB)', exact: true, includeHidden });
 }
 
 export function landingUI(page) {
@@ -325,8 +343,11 @@ export function listboxOf(input) {
 export async function snapshot(listbox) {
   const lb = await listbox.locator();
   return lb.evaluate((el) => [...el.querySelectorAll('[role="option"]')]
-    .filter((o) => !o.closest('[hidden]'))
-    .map((o) => `${o.getAttribute('href')}\t${o.textContent.replace(/\s+/g, ' ').trim()}`));
+    .filter((o) => o.checkVisibility({ visibilityProperty: true }) && o.getClientRects().length)
+    .map((o) => {
+      const href = o.getAttribute('href') ?? o.querySelector('a[href]')?.getAttribute('href');
+      return `${href}\t${o.innerText.replace(/\s+/g, ' ').trim()}`;
+    }));
 }
 
 /** Wait until the visible options stop changing for `quietMs` and return them. */
@@ -357,8 +378,14 @@ export async function clearQuery(input) {
 
 /** Status text that the search host shows (role=status regions). */
 export async function statusText(host) {
-  const texts = await host.locator('[role="status"]').allTextContents();
+  const texts = await host.locator('[role="status"]:visible').allInnerTexts();
   return texts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+/** The visitor-facing message after semantic search fails and keyword results remain. */
+export function isFailureMessage(text) {
+  return /semantic/i.test(text) && /keyword/i.test(text) && !/loading/i.test(text)
+    && /fail|not work|unavailable|could not|couldn.t|cannot|can.t|did not|didn.t|stopped|no longer/i.test(text);
 }
 
 /** A message for a visitor: no stack trace, no exception name, no raw error text. */

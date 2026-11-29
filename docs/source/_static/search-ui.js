@@ -35,7 +35,8 @@ const engine = {
   model: readPrefs().semantic === 'on' ? 'idle' : 'off',
   loaded: 0,
   total: 0,
-  fromCache: false,
+  downloading: false, // the worker fetches weights from the network, not from the browser cache
+  stored: true, // the browser kept the downloaded weights for the next page
   backend: '',
   worker: null,
   listeners: new Set(),
@@ -120,7 +121,10 @@ function spawnWorker(index, forceWasm) {
       engine.model = 'loading';
       engine.loaded = 0;
       engine.total = 0;
+      engine.downloading = false;
       spawnWorker(index, true);
+    } else if (data.type === 'download') {
+      engine.downloading = true;
     } else if (data.type === 'progress') {
       if (data.loaded > engine.loaded) watch('load', LOAD_STALL_MS);
       engine.loaded = data.loaded;
@@ -129,7 +133,9 @@ function spawnWorker(index, forceWasm) {
       unwatch();
       engine.model = 'ready';
       engine.backend = data.backend;
-      writePrefs({ semantic: 'on', loaded: true });
+      engine.stored = data.stored;
+      // `loaded` permits the warm start on focus. It is true only while the weights are in the cache.
+      writePrefs({ semantic: 'on', loaded: data.stored });
     } else if (data.type === 'vector') {
       if (engine.pending && engine.pending.id === data.id) {
         unwatch();
@@ -162,7 +168,7 @@ function spawnWorker(index, forceWasm) {
 function startModel() {
   if (engine.worker) return;
   engine.model = 'loading';
-  engine.fromCache = !!readPrefs().loaded;
+  engine.downloading = false;
   engine.loaded = 0;
   engine.total = 0;
   emit();
@@ -180,6 +186,14 @@ function stopModel() {
   writePrefs({ semantic: 'off' });
   emit();
 }
+
+// Another tab changed the preference: follow it, so that every open page shows the same state.
+window.addEventListener('storage', (event) => {
+  if (event.key !== PREF_KEY) return;
+  const on = readPrefs().semantic === 'on';
+  if (!on && engine.model !== 'off') stopModel();
+  else if (on && engine.model === 'off') { engine.model = 'idle'; emit(); }
+});
 
 function enableModel() {
   engine.fellBack = false;
@@ -252,6 +266,7 @@ function attach({ input, host, mode, maxGroups }) {
   const progress = el('progress', 'srch-progress');
   progress.max = 100;
   progress.hidden = true;
+  progress.setAttribute('aria-label', 'Semantic search model');
   const message = el('div', 'srch-message');
   const list = el('ul', 'srch-list');
   list.id = listId;
@@ -304,7 +319,10 @@ function attach({ input, host, mode, maxGroups }) {
   function setActions(key, ...nodes) {
     if (key === actionsKey) return;
     actionsKey = key;
+    // A focused button that leaves the page would drop the keyboard focus to the document.
+    const focused = actions.contains(document.activeElement);
     actions.replaceChildren(...nodes);
+    if (focused) (nodes[0] || input).focus();
   }
 
   function renderStatus() {
@@ -316,22 +334,32 @@ function attach({ input, host, mode, maxGroups }) {
     if (engine.indexError) {
       text = 'The search index is not available. Use the page search below.';
     } else if (engine.model === 'loading') {
-      text = engine.fromCache
-        ? 'Loading semantic search model from the browser cache'
-        : `Loading semantic search model (\u2248${MODEL_MB} MB, one time)`;
-      if (engine.total) text += `: ${mb(engine.loaded)} of ${mb(engine.total)} MB`;
-      progress.value = engine.total ? (100 * engine.loaded) / engine.total : 0;
-      setActions('loading', keywordOnly);
+      // The size note shows when the weights come from the network: no earlier page load stored
+      // them, or the worker reports a download. A start from the browser cache also reports
+      // bytes, but it takes about a second and is not a download, so it shows no byte count.
+      const stored = readPrefs().loaded;
+      text = 'Loading semantic search model';
+      if (engine.downloading || stored !== true) text += ` (\u2248${MODEL_MB} MB${stored === false ? '' : ', one time'})`;
+      if (engine.downloading && engine.total) {
+        text += `: ${mb(engine.loaded)} of ${mb(engine.total)} MB`;
+        progress.value = (100 * engine.loaded) / engine.total;
+      } else {
+        progress.removeAttribute('value');
+      }
     } else if (engine.model === 'off') {
       text = 'Keyword search is active. Semantic search matches meaning, also across languages, and runs in your browser after you enable it.';
       setActions('off', turnOn);
     } else if (engine.model === 'error') {
       text = 'Semantic search stopped. Keyword results are still shown.';
       setActions('error', retry);
-    } else if (engine.model === 'ready' && engine.fellBack) {
-      text = 'GPU acceleration failed in this browser, so semantic search runs on the CPU and answers more slowly.';
+    } else {
+      text = engine.model === 'ready' && engine.fellBack
+        ? 'GPU acceleration failed in this browser, so semantic search runs on the CPU and answers more slowly.'
+        : 'Semantic search is on.';
+      if (engine.model === 'ready' && !engine.stored) text += ' This browser did not keep the model, so each page downloads it again.';
     }
-    if (!['loading', 'off', 'error'].includes(engine.model)) setActions('none');
+    // While semantic search is on, the visitor can always turn it off.
+    if (['idle', 'loading', 'ready'].includes(engine.model)) setActions('on', keywordOnly);
     // Screen readers still hear the result count.
     count.textContent = query && !semanticPending ? `${total} result${total === 1 ? '' : 's'}` : '';
     host.dataset.state = semanticPending ? 'pending' : engine.model;
@@ -481,6 +509,8 @@ function attach({ input, host, mode, maxGroups }) {
       runSemantic(ticket);
     }
     if (engine.model !== 'ready' && engine.model !== 'loading') semanticPending = false;
+    // Keyword only: results that came from the model leave the list at once.
+    if (engine.model === 'off') semantic = null;
     const changed = lastModel !== engine.model;
     lastModel = engine.model;
     // Progress ticks update the status line only, so the list does not flicker.
@@ -514,13 +544,16 @@ function attach({ input, host, mode, maxGroups }) {
   });
 
   if (mode === 'dialog') {
-    // Sphinx handlers on `document` cancel Escape when focus is outside an input, which stops
-    // the native close. Close the dialog from here when focus is on a result.
-    host.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || event.isComposing) return;
+    // Sphinx handlers on `document` cancel Escape when focus is outside a form control, which
+    // stops the native close. Focus is there when it is on a result, and also after a rerender
+    // removed the focused element. Close the dialog from here in both cases.
+    const dialog = host.closest('dialog');
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.isComposing || !dialog.open) return;
+      if (event.target instanceof Element && event.target.matches('input, textarea, select, button')) return;
       event.preventDefault();
-      host.closest('dialog').close();
-    });
+      dialog.close();
+    }, true);
   }
 
   let nativeQuery = '';

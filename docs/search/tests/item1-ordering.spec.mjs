@@ -82,8 +82,12 @@ test.describe('item 1: ordering', () => {
       window.__snaps = [];
       const take = () => window.__snaps.push({
         text: input.value,
-        items: [...list.querySelectorAll('[role="option"]')].filter((o) => !o.closest('[hidden]'))
-          .map((o) => `${o.getAttribute('href')}\t${o.textContent.replace(/\s+/g, ' ').trim()}`),
+        items: [...list.querySelectorAll('[role="option"]')]
+          .filter((o) => o.checkVisibility({ visibilityProperty: true }) && o.getClientRects().length)
+          .map((o) => {
+            const href = o.getAttribute('href') ?? o.querySelector('a[href]')?.getAttribute('href');
+            return `${href}\t${o.innerText.replace(/\s+/g, ' ').trim()}`;
+          }),
       });
       new MutationObserver(take).observe(list, { childList: true, subtree: true, attributes: true, characterData: true });
     }, listId);
