@@ -175,6 +175,7 @@ for (const surface of ['landing', 'page']) {
     const ui = await open(page, surface);
     await ui.input.fill(QUERY);
     const before = await stableSnapshot(ui.listbox);
+    await ui.input.focus();
     await ui.input.dispatchEvent('compositionstart');
     await ui.input.dispatchEvent('keydown', { key: 'Escape', code: 'Escape', isComposing: true });
     await expect(ui.input).toBeFocused();
