@@ -100,7 +100,10 @@ export async function startServer(root) {
       res.end(body);
     };
     try {
-      state.requests.push({ path: url.pathname + url.search, headers: req.headers });
+      state.requests.push({
+        path: url.pathname + url.search, headers: req.headers,
+        receivedAt: performance.timeOrigin + performance.now(),
+      });
       if (url.pathname.startsWith('/__probe/')) {
         const entry = { kind: url.pathname.slice('/__probe/'.length), params: Object.fromEntries(url.searchParams), t: Date.now() };
         if (entry.kind === 'init') return send(200, JSON.stringify(state.control), 'application/json');
