@@ -1,8 +1,8 @@
 /*
  * Web Worker for the semantic search: it loads EmbeddingGemma 2 (text tower) and embeds queries,
  * so that typing never blocks the page. Messages in: {type: 'load', meta, forceWasm}, {type: 'embed', id, text}.
- * Messages out: {type: 'progress', loaded, total}, {type: 'ready', backend}, {type: 'fallback'}, {type: 'error', message},
- * {type: 'vector', id, vector}. An error is fatal: the worker closes after it.
+ * Messages out: {type: 'download'}, {type: 'progress', loaded, total}, {type: 'ready', backend, stored}, {type: 'fallback'},
+ * {type: 'error', message}, {type: 'vector', id, vector}. An error is fatal: the worker closes after it.
  */
 const runtimeBase = new URL('search/', self.location.href).href;
 let extractor = null;
@@ -51,11 +51,19 @@ async function load(meta, forceWasm) {
   // twice. Point every Hub request at the pinned revision and fetch config.json once.
   const hubFetch = tf.env.fetch;
   const configs = new Map();
+  // Weight files that come from the network. A file in the browser cache never reaches this function.
+  const fetched = new Set();
   tf.env.fetch = (url, init) => {
     if (typeof url !== 'string') return hubFetch(url, init);
     const pinned = url.replace(`/${meta.model}/resolve/main/`, `/${meta.model}/resolve/${meta.revision}/`);
     if (/\/(?:vision|audio)[^/]*\.onnx/.test(pinned)) throw new Error('Only the text model is permitted.');
-    if (!pinned.endsWith('/config.json') || (init && init.headers && init.headers.Range)) return hubFetch(pinned, init);
+    // A size probe asks for one byte: the runtime sets `Range` on a Headers object.
+    const probe = new Headers(init && init.headers).has('Range');
+    if (!probe && /\.onnx(?:_data)?$/.test(pinned)) {
+      if (!fetched.size) self.postMessage({ type: 'download' });
+      fetched.add(url);
+    }
+    if (!pinned.endsWith('/config.json')) return hubFetch(pinned, init);
     if (!configs.has(pinned)) configs.set(pinned, hubFetch(pinned, init));
     return configs.get(pinned).then((response) => response.clone());
   };
@@ -94,7 +102,16 @@ async function load(meta, forceWasm) {
     extractor = await tf.pipeline('feature-extraction', meta.model, options('wasm'));
     backend = 'WASM';
   }
-  if (!failed) self.postMessage({ type: 'ready', backend });
+  // A browser can refuse to store a large file, for example in a private window. Then the next
+  // page downloads the weights again, and the page must not promise a start from the cache.
+  let stored = true;
+  try {
+    const cache = fetched.size ? await caches.open(tf.env.cacheKey) : null;
+    for (const url of fetched) stored = stored && !!(await cache.match(url));
+  } catch (e) {
+    stored = false;
+  }
+  if (!failed) self.postMessage({ type: 'ready', backend, stored });
 }
 
 // Only the newest query matters: a query that waits while another one runs is dropped.

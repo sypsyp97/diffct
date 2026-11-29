@@ -5,7 +5,7 @@ diffct
 
    <div class="landing-search">
      <form action="search.html" method="get" role="search">
-       <input type="search" name="q" placeholder="Search the documentation" aria-label="Search the documentation" autocomplete="off" autofocus>
+       <input type="search" name="q" placeholder="Search the documentation" aria-label="Search the documentation" autocomplete="off">
      </form>
      <div class="srch-mount"></div>
    </div>

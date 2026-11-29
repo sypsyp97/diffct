@@ -112,9 +112,14 @@ figure.example-figure figcaption { font-size: 0.85rem; color: var(--pst-color-te
 #search-results.srch-stale { opacity: 0.45; }
 .landing-search .srch-host { margin-bottom: 1rem; }
 #pst-search-dialog { width: min(46rem, 94vw); }
-#pst-search-dialog .srch-host { margin-top: 0.5rem; padding: 0.5rem 0.75rem 0.75rem; max-height: 65vh; overflow-y: auto;
+/* The dialog keeps the height limit of the theme. The results take the space below the input and
+   scroll inside it, so they stay reachable on a short screen. A scroll gesture in the results or
+   over the backdrop does not move the page behind the dialog. */
+#pst-search-dialog[open] { display: flex; flex-direction: column; overflow: hidden; overscroll-behavior: contain; }
+#pst-search-dialog .srch-host { margin-top: 0.5rem; padding: 0.5rem 0.75rem 0.75rem; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--pst-color-background); border: 1px solid var(--pst-color-border); border-radius: 0.5rem; }
-#pst-search-dialog { overflow: visible; }
+#pst-search-dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 @media (max-width: 500px) {
   .srch-item { grid-template-columns: 1fr; }
   .srch-tag { justify-self: start; order: 2; }
