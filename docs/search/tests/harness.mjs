@@ -90,6 +90,8 @@ export async function startServer(root) {
     probes: [],
     gates: [], // { kind, match(params), gate: deferred, seen: deferred }
     probeDelay: null, // (entry) => milliseconds
+    requests: [], // static-server requests, including browser-process prefetches
+    fileDelay: null, // (pathname) => milliseconds before serving the file
   };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -98,6 +100,7 @@ export async function startServer(root) {
       res.end(body);
     };
     try {
+      state.requests.push({ path: url.pathname + url.search, headers: req.headers });
       if (url.pathname.startsWith('/__probe/')) {
         const entry = { kind: url.pathname.slice('/__probe/'.length), params: Object.fromEntries(url.searchParams), t: Date.now() };
         if (entry.kind === 'init') return send(200, JSON.stringify(state.control), 'application/json');
@@ -112,6 +115,8 @@ export async function startServer(root) {
         }
         return send(200, 'ok', 'text/plain');
       }
+      const delay = state.fileDelay?.(url.pathname);
+      if (delay) await sleep(delay);
       if (state.overlays.has(url.pathname)) {
         const o = state.overlays.get(url.pathname);
         return send(200, o.body, o.type);
@@ -143,6 +148,8 @@ export async function startServer(root) {
       state.probes = [];
       state.gates = [];
       state.probeDelay = null;
+      state.requests = [];
+      state.fileDelay = null;
     },
     probes(kind) { return state.probes.filter((p) => p.kind === kind); },
     /** Hold the matching probe until `release()`; `seen` resolves when the probe arrives. */
