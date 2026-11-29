@@ -30,6 +30,7 @@ extensions = [
     'sphinx_design',
     'sphinx_llms_txt',
     'search_chunks',
+    'page_markup',
 ]
 
 llms_txt_title = 'diffct'

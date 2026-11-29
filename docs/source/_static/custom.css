@@ -66,6 +66,9 @@ html[data-theme="dark"] .bd-content .sd-card-img-top {
   background: #0f1216;
 }
 
+/* Content images carry their pixel size as attributes. The height follows the displayed width. */
+.bd-article img { max-width: 100%; height: auto; }
+
 /* Example result figures */
 figure.example-figure img { border-radius: 0.4rem; width: 100%; height: auto; }
 .bd-content img.performance-chart { display: block; max-width: 760px; width: 100%; margin: 0 auto 1rem; }
@@ -79,7 +82,9 @@ figure.example-figure figcaption { font-size: 0.85rem; color: var(--pst-color-te
 .srch-bar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.25rem 1rem;
   font-size: 0.85rem; color: var(--pst-color-text-muted); }
 .srch-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.srch-landing .search-button-field { display: none; }
+/* The landing box replaces the navbar search button. The selector needs no script, so the
+   navigation bar has its final layout at the first paint. */
+.srch-landing .search-button-field, html:has(.landing-search) .search-button-field { display: none; }
 .srch-actions { display: inline-flex; flex-wrap: wrap; gap: 0.5rem; }
 .srch-button { background: none; border: 1px solid var(--pst-color-border); border-radius: 0.3rem; padding: 0.1rem 0.55rem;
   font: inherit; color: var(--pst-color-link); cursor: pointer; }
@@ -111,6 +116,15 @@ figure.example-figure figcaption { font-size: 0.85rem; color: var(--pst-color-te
 .srch-foot { margin-top: 0.4rem; font-size: 0.9rem; }
 #search-results.srch-stale { opacity: 0.45; }
 .landing-search .srch-host { margin-bottom: 1rem; }
+/* The script fills the panel after the first paint. Reserve the height of its first state, so the
+   text below does not move. The search page reserves one screen: the footer is below it from the
+   first paint, and the standard result list stays below it while the results above it arrive. */
+.landing-search .srch-mount { min-height: 7.1rem; margin: 0.5rem 0 1rem; }
+.bd-search-container { min-height: 90vh; }
+.bd-search-container .srch-mount { min-height: 75vh; }
+@media (max-width: 500px) {
+  .landing-search .srch-mount { min-height: 12.6rem; }
+}
 #pst-search-dialog { width: min(46rem, 94vw); }
 #pst-search-dialog .srch-host { margin-top: 0.5rem; padding: 0.5rem 0.75rem 0.75rem; max-height: 65vh; overflow-y: auto;
   background: var(--pst-color-background); border: 1px solid var(--pst-color-border); border-radius: 0.5rem; }
