@@ -87,7 +87,18 @@ test('P1.2 first image has high priority and later images load lazily', async ({
 for (const viewport of viewports) {
   test(`P1.3 visible images fit the article at ${viewport.width}px`, async ({ page, site }) => {
     await page.setViewportSize(viewport);
+    const parser = await page.context().newPage();
     for (const file of imagePages(site.root)) {
+      const html = fs.readFileSync(path.join(site.root, file), 'utf8');
+      const redirects = await parser.evaluate((html) => {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        return [...doc.querySelectorAll('meta[http-equiv="refresh" i]')]
+          .some((meta) => /^\s*0\s*;\s*url\s*=/i.test(meta.content));
+      }, html);
+      if (redirects) {
+        expect(namedImagePages, `${file} redirects`).not.toContain(file);
+        continue;
+      }
       for (const img of await articleImages(page, site, file, { rendered: true })) {
         const element = page.locator('article img[src]').nth(img.index);
         if (!await element.isVisible()) continue;
