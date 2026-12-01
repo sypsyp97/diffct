@@ -2,23 +2,41 @@
  * Web Worker for the semantic search: it loads EmbeddingGemma 2 (text tower) and embeds queries,
  * so that typing never blocks the page. Messages in: {type: 'load', meta, forceWasm}, {type: 'embed', id, text}.
  * Messages out: {type: 'download'}, {type: 'progress', loaded, total}, {type: 'ready', backend, stored}, {type: 'fallback'},
- * {type: 'error', message}, {type: 'vector', id, vector}. An error is fatal: the worker closes after it.
+ * {type: 'error', message}, {type: 'vector', id, vector}. An error or WebGPU fallback is terminal: the worker closes after it.
  */
 const runtimeBase = new URL('search/', self.location.href).href;
 let extractor = null;
 let latest = null;
-let busy = false;
 let backend = '';
-let failed = false;
+// Lifecycle phases: 'idle' -> 'loading' -> 'ready' <-> 'draining'; terminal: 'fallback' | 'failed'.
+let phase = 'idle';
+
+function isTerminal() {
+  return phase === 'fallback' || phase === 'failed';
+}
 
 // A fatal error ends this worker. The page keeps keyword search and offers a retry.
 function fail(error) {
-  if (failed) return;
-  failed = true;
+  if (isTerminal()) return;
+  phase = 'failed';
   latest = null;
   extractor = null;
   try {
     self.postMessage({ type: 'error', message: String(error) });
+  } finally {
+    self.close();
+  }
+}
+
+// ONNX Runtime keeps its WebGPU state in this worker, so the WASM retry needs a fresh one.
+function fallback(reason, err) {
+  if (isTerminal()) return;
+  phase = 'fallback';
+  latest = null;
+  extractor = null;
+  console.warn(reason, err);
+  try {
+    self.postMessage({ type: 'fallback' });
   } finally {
     self.close();
   }
@@ -35,7 +53,7 @@ self.addEventListener('unhandledrejection', (event) => {
 // Count only the files that download for text.
 const downloads = new Map();
 function onProgress(info) {
-  if (failed || info.status !== 'progress' || /vision_encoder|audio_encoder/.test(info.file)) return;
+  if (phase !== 'loading' || info.status !== 'progress' || /vision_encoder|audio_encoder/.test(info.file)) return;
   if (!Number.isFinite(info.loaded) || !Number.isFinite(info.total)) return;
   downloads.set(info.file, info);
   let loaded = 0;
@@ -46,6 +64,7 @@ function onProgress(info) {
 
 async function load(meta, forceWasm) {
   const tf = await import(runtimeBase + 'transformers.min.js');
+  if (phase !== 'loading') return;
   tf.env.allowLocalModels = false;
   // transformers.js 4.3.1 probes file sizes at `main` without the revision, and loads config.json
   // twice. Point every Hub request at the pinned revision and fetch config.json once.
@@ -60,7 +79,7 @@ async function load(meta, forceWasm) {
     // A size probe asks for one byte: the runtime sets `Range` on a Headers object.
     const probe = new Headers(init && init.headers).has('Range');
     if (!probe && /\.onnx(?:_data)?$/.test(pinned)) {
-      if (!fetched.size) self.postMessage({ type: 'download' });
+      if (!fetched.size && phase === 'loading') self.postMessage({ type: 'download' });
       fetched.add(url);
     }
     if (!pinned.endsWith('/config.json')) return hubFetch(pinned, init);
@@ -78,30 +97,32 @@ async function load(meta, forceWasm) {
   };
   // The checkpoint is multimodal. Without these configs, only the text model downloads.
   const config = await tf.AutoConfig.from_pretrained(meta.model, { revision: meta.revision });
+  if (phase !== 'loading') return;
   delete config.vision_config;
   delete config.audio_config;
   const options = (device) => ({
     device, dtype: meta.dtype, revision: meta.revision, config, progress_callback: onProgress,
   });
   let adapter = null;
-  try { adapter = forceWasm ? null : self.navigator.gpu ? await self.navigator.gpu.requestAdapter() : null; } catch (e) { /* no WebGPU */ }
+  try { adapter = forceWasm ? null : (self.navigator && self.navigator.gpu) ? await self.navigator.gpu.requestAdapter() : null; } catch (e) { /* no WebGPU */ }
+  if (phase !== 'loading') return;
+  let loadedExtractor = null;
+  let loadedBackend = '';
   if (adapter) {
     try {
       runtime('asyncify');
-      extractor = await tf.pipeline('feature-extraction', meta.model, options('webgpu'));
-      backend = 'WebGPU';
+      loadedExtractor = await tf.pipeline('feature-extraction', meta.model, options('webgpu'));
+      loadedBackend = 'WebGPU';
     } catch (e) {
-      if (failed) return;
-      // ONNX Runtime keeps its WebGPU state in this worker, so the WASM retry needs a fresh one.
-      console.warn('WebGPU failed, asking for a fresh WASM worker:', e);
-      self.postMessage({ type: 'fallback' });
+      fallback('WebGPU failed, asking for a fresh WASM worker:', e);
       return;
     }
   } else {
     runtime('jsep');
-    extractor = await tf.pipeline('feature-extraction', meta.model, options('wasm'));
-    backend = 'WASM';
+    loadedExtractor = await tf.pipeline('feature-extraction', meta.model, options('wasm'));
+    loadedBackend = 'WASM';
   }
+  if (phase !== 'loading') return;
   // A browser can refuse to store a large file, for example in a private window. Then the next
   // page downloads the weights again, and the page must not promise a start from the cache.
   let stored = true;
@@ -111,31 +132,34 @@ async function load(meta, forceWasm) {
   } catch (e) {
     stored = false;
   }
-  if (!failed) self.postMessage({ type: 'ready', backend, stored });
+  if (phase !== 'loading') return;
+  extractor = loadedExtractor;
+  backend = loadedBackend;
+  phase = 'ready';
+  self.postMessage({ type: 'ready', backend, stored });
 }
 
 // Only the newest query matters: a query that waits while another one runs is dropped.
 async function drain() {
-  if (busy || !extractor) return;
-  busy = true;
+  if (phase !== 'ready' || !extractor || !latest) return;
+  phase = 'draining';
   try {
-    while (latest) {
+    while (phase === 'draining' && extractor && latest) {
       const { id, text } = latest;
       latest = null;
       try {
         const out = await extractor(text, { pooling: 'mean', normalize: true });
-        if (failed) return;
+        if (phase !== 'draining') return;
         if (out.dims.length !== 2 || out.dims[0] !== 1 || out.data.length !== out.dims[1]) {
           throw new Error('The query model returned an invalid embedding shape.');
         }
         const vector = Float32Array.from(out.data);
         self.postMessage({ type: 'vector', id, vector }, [vector.buffer]);
       } catch (e) {
-        if (failed) return;
+        if (isTerminal()) return;
         if (backend === 'WebGPU') {
           // Same reason as a WebGPU load failure: retry in a fresh WASM worker.
-          console.warn('WebGPU embedding failed, asking for a fresh WASM worker:', e);
-          self.postMessage({ type: 'fallback' });
+          fallback('WebGPU embedding failed, asking for a fresh WASM worker:', e);
           return;
         }
         fail(e);
@@ -143,14 +167,21 @@ async function drain() {
       }
     }
   } finally {
-    busy = false;
+    if (phase === 'draining') phase = 'ready';
   }
 }
 
 self.onmessage = async ({ data }) => {
-  if (failed) return;
+  if (isTerminal() || !data) return;
   if (data.type === 'load') {
-    try { await load(data.meta, data.forceWasm); drain(); } catch (e) { fail(e); }
+    if (phase !== 'idle') return;
+    phase = 'loading';
+    try {
+      await load(data.meta, data.forceWasm);
+      drain();
+    } catch (e) {
+      fail(e);
+    }
   } else if (data.type === 'embed') {
     latest = data;
     drain();
