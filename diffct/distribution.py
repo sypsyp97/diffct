@@ -126,7 +126,7 @@ def preflight(error=None, metadata=None, *, process_group=None, world_size=1,
     failure = next((entry[0] for entry in results if entry[0] is not None), None)
     if failure is not None:
         classes = {kind.__name__: kind for kind in (TypeError, ValueError, RuntimeError,
-                                                   PermissionError, FileNotFoundError)}
+                                                    PermissionError, FileNotFoundError, OSError)}
         raise classes.get(failure[0], RuntimeError)(failure[1])
     if any(entry[1] != metadata for entry in results):
         raise ValueError(mismatch)
