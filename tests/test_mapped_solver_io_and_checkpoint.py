@@ -1,10 +1,11 @@
 """Mapped solver recovery and checkpoint ownership on real Gloo groups."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from enum import Enum
 import json
 import os
+import pathlib
 from pathlib import Path
 import re
 import shutil
@@ -34,6 +35,17 @@ TOLERANCE = dict(rtol=3e-11, atol=3e-12)
 STATES = {"x", "s", "p", "r", "q"}
 BACK, FORWARD = "backproject_into", "project_into"
 OPERATOR_SEQUENCE = [BACK] + [FORWARD, BACK] * STEPS
+
+
+@contextmanager
+def _patch_fs(name, replacement):
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch(f"os.{name}", replacement))
+        # Older pathlib versions cache filesystem functions on the accessor class.
+        accessor = getattr(pathlib, "_NormalAccessor", None)
+        if accessor is not None and hasattr(accessor, name):
+            stack.enter_context(mock.patch.object(accessor, name, staticmethod(replacement)))
+        yield
 
 
 @contextmanager
@@ -434,7 +446,7 @@ def _checkpoint_fault(directory, step, rank, world, operation):
         return replace(source, destination, *args, **kwargs)
 
     if operation == "publish":
-        patch = mock.patch.object(os, "replace", replace_metadata)
+        patch = _patch_fs("replace", replace_metadata)
     else:
         patch = mock.patch.object(diffct.NpyStore, "create", create_store)
     with patch:
@@ -567,7 +579,7 @@ def test_checkpoint_cleanup_removes_only_empty_owned_ancestors_bottom_up(tmp_pat
             assert not rank_directory.exists(), "ancestor removal started before rank cleanup"
         return real_rmdir(path, *args, **kwargs)
 
-    with mock.patch.object(diffct.NpyStore, "flush", flush), mock.patch.object(os, "rmdir", rmdir):
+    with mock.patch.object(diffct.NpyStore, "flush", flush), _patch_fs("rmdir", rmdir):
         with pytest.raises(OSError, match="step-one flush failed"):
             _solve(operator, source, output, tmp_path, "fault", 1, checkpoint_directory=directory)
     assert removed == [step_directory, directory, outer]
@@ -638,7 +650,7 @@ def _rank_conflict_worker(rank, rendezvous, directory):
                 removed.append(attempted.name)
 
         dist.barrier(group=operator.process_group)
-        with mock.patch.object(os, "mkdir", mkdir), mock.patch.object(shutil, "rmtree", rmtree):
+        with _patch_fs("mkdir", mkdir), mock.patch.object(shutil, "rmtree", rmtree):
             record = _observe_call(lambda: _solve(operator, source, output, local, "fault", 1,
                                                    checkpoint_directory=checkpoint))
         records = _finish_record(root, rank, dict(record, created=created, removed=removed))
@@ -688,7 +700,7 @@ def _empty_checkpoint_directory_worker(rank, rendezvous, directory):
             return original_rmdir(path, *args, **kwargs)
 
         dist.barrier(group=operator.process_group)
-        with mock.patch.object(os, "rmdir", rmdir), \
+        with _patch_fs("rmdir", rmdir), \
                 _checkpoint_fault(checkpoint, 1, rank, 2, "flush") as (error, events):
             record = _observe_call(lambda: _solve(operator, source, output, local, "fault", 1,
                                                    checkpoint_directory=checkpoint))
@@ -809,8 +821,8 @@ def _checkpoint_mismatch_worker(rank, rendezvous, directory, mismatch):
             return agree(operator, error, token, **kwargs)
 
         dist.barrier(group=operator.process_group)
-        with mock.patch.object(os, "mkdir", create_parent), mock.patch.object(os, "replace", replace_metadata), \
-                mock.patch.object(os, "rmdir", record_removal("rmdir", rmdir, parent_dirs)), \
+        with _patch_fs("mkdir", create_parent), _patch_fs("replace", replace_metadata), \
+                _patch_fs("rmdir", record_removal("rmdir", rmdir, parent_dirs)), \
                 mock.patch.object(shutil, "rmtree", record_removal("rmtree", rmtree, parent_dirs.union(rank_dirs))), \
                 mock.patch.object(dist, "all_reduce", observed_all_reduce), \
                 mock.patch.object(dist, "barrier", observed_barrier), \
@@ -901,7 +913,7 @@ def test_checkpoint_releases_staging_mappings_before_publish_or_cleanup(tmp_path
 
     with mock.patch.object(diffct.NpyStore, "create", create_store), \
             mock.patch.object(diffct.NpyStore, "write", write_store), \
-            mock.patch.object(os, "replace", replace_metadata), mock.patch.object(shutil, "rmtree", remove_rank):
+            _patch_fs("replace", replace_metadata), mock.patch.object(shutil, "rmtree", remove_rank):
         if fail_staging:
             with pytest.raises(OSError, match="fault with a staging mapping open"):
                 _solve(operator, source, output, tmp_path, "mapped", 1, checkpoint_directory=directory)
