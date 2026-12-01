@@ -321,11 +321,22 @@ The workspace must be new; initialization, vector operations, norms,
 fingerprints and checkpoint copies operate on bounded blocks. Measurements
 are checked for finite values in bounded blocks before creating the workspace
 or writing the output; every rank agrees on admission before execution.
+In distributed runs, rank-local block reads, updates, norm reads and flushes are
+collectively gated before the next numerical collective or return so a local
+I/O failure raises promptly on every rank without stranding peers and leaves
+the parent process group reusable. Mid-iteration failures do not roll back
+caller-owned `output` storage, and recovery from a crashed/dead rank is not
+promised.
 
 Checkpoint paths are `step-000002/rank-00000/metadata.json`, for example.
 Saving never replaces a step: when the rank directory of a step already
 exists, the solve raises a `ValueError` and leaves the saved checkpoint
 unchanged. Use a new `checkpoint_directory` for a new solve.
+When a caught, collectively agreed staging or publication failure aborts a
+checkpoint attempt, each rank removes only directories created by that failed
+attempt (its rank directory, then empty attempt-created parent directories
+bottom-up after cross-rank synchronization), leaving earlier steps and
+pre-existing directories untouched so the failed step can be retried cleanly.
 Resume from the corresponding rank directory using `resume=...`; `iterations`
 is the total target, including saved steps. Complete CGLS/SIRT/Adam state and
 residual history are restored. Fingerprints bind the acquisition, measurements,

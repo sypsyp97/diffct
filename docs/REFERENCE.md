@@ -227,7 +227,14 @@ Backprojection keeps each native GPU tile accumulator across all contributing
 view/pixel batches, then downloads the completed tile. Projection and geometry
 VJPs reuse contiguous native layouts. Automatic scheduling compares spatial,
 view and bounded-window orders, slabs and blocks, using copy estimates and
-short real pilots. `last_execution_stats` separates actual copy payloads from
+short real pilots. `Projector.last_execution` exposes the caller-owned
+per-thread execution handle (`generation`, `owner`, `phase`, `forward_stats`,
+`backward_stats`, `latest_stats`) for the latest forward call on that operator,
+so an older or higher-order autograd graph's backward pass reports into its own
+execution record without overwriting a newer call's report and bound-trajectory
+or parameterized-surface calls still attribute reports to the caller's
+`Projector`. `last_execution_stats` remains a compatibility view over the
+current execution's latest report and separates actual copy payloads from
 pilot work and estimated candidate costs. Copy counters exclude distributed
 layout metadata and planning control messages. Manual `schedule` choices support
 reproducible comparisons. Pinned slots, host fragments and local geometry have
