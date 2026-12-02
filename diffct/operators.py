@@ -18,8 +18,21 @@ from .storage import TensorStore
 from .streaming import _validate_stores
 from .surfaces import ParameterizedSurface, _GeometrySpec, _sample_geometry, _sample_offsets
 from .surface_gradients import surface_batch_vjp
-from .utils import (TorchCUDABridge, _ExecutionStats, _cast_work, _get_numba_external_stream_for,
-                    _publish_stats_into, _raise_geometry_errors, _stats_view, _work_dtype)
+from .utils import (
+    TorchCUDABridge,
+    _ExecutionStats,
+    _LastExecution,
+    _active_execution_record,
+    _add_snapshot_d2h_bytes,
+    _cast_work,
+    _consume_snapshot_d2h_bytes,
+    _execution_backward,
+    _execution_forward,
+    _get_numba_external_stream_for,
+    _raise_geometry_errors,
+    _reset_snapshot_d2h_bytes,
+    _work_dtype,
+)
 from .backends import (_GEOMETRY_FORWARD_DERIVATIVE, ReferenceProjector, _NumericalFailure, _flat_admission_batches,
                        _forward_tangent, select_backend, voxel_spacing_tuple)
 from .distribution import Partition
@@ -247,7 +260,7 @@ class _ProjectorAutograd(torch.autograd.Function):
         ctx.geometry_spec = geometry_spec
         ctx.input_device = tensor.device
         ctx.input_dtype = tensor.dtype
-        ctx.stats_view = _stats_view()
+        ctx.execution = _active_execution_record()
         needs_geometry = any(component.requires_grad for component in geometry) or (
             projector._distributed and projector.world_size > 1
             and projector._geometry_trainable
@@ -264,8 +277,8 @@ class _ProjectorAutograd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # Autograd can run this on a device thread; report to the forward's thread.
-        with _publish_stats_into(ctx.stats_view):
+        # Autograd can run this on a device thread; report into the forward's execution record.
+        with _execution_backward(ctx.execution):
             return _ProjectorAutograd._backward(ctx, grad_output)
 
     @staticmethod
@@ -447,6 +460,7 @@ class Projector:
     in backward even when their local input and geometry require no gradients.
     """
 
+    last_execution = _LastExecution()
     last_execution_stats = _ExecutionStats()
 
     def __init__(self, trajectory, volume_shape, detector_shape, *, beam="cone",
@@ -466,11 +480,9 @@ class Projector:
         if not isinstance(partition, str) or partition not in ("views", "space", "hybrid"):
             raise ValueError("partition must be 'views', 'space', or 'hybrid'")
         self.schedule = schedule
-        self.last_execution_stats = None
         if not isinstance(schedule, str) or schedule not in ("auto", "spatial", "views", "window"):
             raise ValueError("schedule must be 'auto', 'spatial', 'views', or 'window'")
         self._schedule_cache = {}
-        self._snapshot_d2h_bytes = 0
         if beam not in ("parallel", "fan", "cone", "parallel3d"):
             raise ValueError("beam must be 'parallel', 'fan', 'cone', or 'parallel3d'")
         self.beam = beam
@@ -1272,8 +1284,7 @@ class Projector:
                 self._partition.preflight(error)
             chosen, pilots, cached = self._choose_schedule(source, sink, is_project, geometry, plan, geometry_spec)
             stats = self._execution_stats(chosen, is_project)
-            stats["d2h_bytes"] = self._snapshot_d2h_bytes
-            self._snapshot_d2h_bytes = 0
+            stats["d2h_bytes"] = _consume_snapshot_d2h_bytes(self)
             stats["pilot"], stats["selection_cached"] = pilots, cached
             # Over NCCL, a rank whose launch failed skips its later launches but
             # keeps every collective of the schedule; settle then raises on every
@@ -1818,9 +1829,12 @@ class Projector:
                     if read_rays:
                         ready = pipe.upload_store(source, (local, *pixels), targets[-1])
                 elif packed:
-                    for pinned, target in copies:
-                        _pipeline._copy(target, pinned, pipe.stats)
-                    ready = slot.event = pipe.event(pipe.upload)
+                    try:
+                        for pinned, target in copies:
+                            _pipeline._copy(target, pinned, pipe.stats)
+                    finally:
+                        ready = pipe.event(pipe.upload)
+                        slot.mark_upload(ready)
                 else:
                     for value, target in zip(cpu_geometry, targets):
                         ready = pipe.upload_tensor(value, target)
@@ -2170,8 +2184,14 @@ class Projector:
                 torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.SUM, group=owner._process_group)
                 stats["collective_calls"] += 1
                 stats["collective_bytes"] += value.numel() * value.element_size()
-                pipe.upload.wait_event(ready)
-                pipe.upload_tensor(value, native[selected])
+                with torch.cuda.device(pipe.device), torch.cuda.stream(pipe.upload):
+                    pipe.upload.wait_event(ready)
+                    try:
+                        _pipeline._copy(native[selected], value, stats)
+                    finally:
+                        uploaded = pipe.event(pipe.upload)
+                        pipe.retain(uploaded, None, native[selected])
+                uploaded.synchronize()
 
         pipe.drain_tensor(native, ready, GlooTile(), tuple(slice(0, size) for size in native.shape))
         pipe.compute.wait_event(pipe.event(pipe.upload))
@@ -2641,7 +2661,7 @@ class Projector:
         if isinstance(volume, torch.Tensor) and volume.ndim > len(self.volume_shape):
             return self._native_batch(volume, True)
         self.last_execution_stats = None
-        self._snapshot_d2h_bytes = 0
+        _reset_snapshot_d2h_bytes(self)
         plan, geometry_spec, geometry = self._prepare_execution(volume, True)
         return _ProjectorAutograd.apply(volume, self, "project", plan, geometry_spec, self._participation(), *geometry)
 
@@ -2664,7 +2684,7 @@ class Projector:
         if isinstance(sinogram, torch.Tensor) and sinogram.ndim > len(self.projection_shape):
             return self._native_batch(sinogram, False)
         self.last_execution_stats = None
-        self._snapshot_d2h_bytes = 0
+        _reset_snapshot_d2h_bytes(self)
         plan, geometry_spec, geometry = self._prepare_execution(sinogram, False)
         return _ProjectorAutograd.apply(sinogram, self, "backproject", plan, geometry_spec, self._participation(), *geometry)
 
@@ -2698,11 +2718,18 @@ class Projector:
         """
         return self._call_with_geometry(trajectory, "_execute_into", sinogram, output, False)
 
+    def _clone_bound(self, owner_ref):
+        cloned = copy(self)
+        cloned._report_owner_ref = owner_ref
+        return cloned
+
     def _call_with_geometry(self, trajectory, operation, *args):
+        with _execution_forward(self) as record:
+            return self._dispatch_with_geometry(record, trajectory, operation, *args)
+
+    def _dispatch_with_geometry(self, record, trajectory, operation, *args):
         # A bound owner keeps outstanding autograd graphs independent while
         # sharing the immutable partition and runtime configuration.
-        self.last_execution_stats = None
-        self._snapshot_d2h_bytes = 0
         owner, error, surface_metadata = self, None, None
         override = trajectory is not None
         if trajectory is None and self._learnable:
@@ -2718,7 +2745,7 @@ class Projector:
                 )
                 if views != self._n_views:
                     raise ValueError("per-call trajectory must keep the constructor view count")
-                owner = copy(self)
+                owner = self._clone_bound(record._owner_ref)
                 owner._trajectory = frames
                 owner._learnable = (tuple(trajectory)
                                     if not override or any(value.requires_grad for value in trajectory) else ())
@@ -2810,20 +2837,16 @@ class Projector:
             # Backward may replay the sampler after the caller replaces it.
             # Capture Python references here; execution owns tensor snapshots.
             if owner is self:
-                owner = copy(self)
+                owner = self._clone_bound(record._owner_ref)
             owner.detector_surface = copy(owner.detector_surface)
             if owner._reference is not None:
                 owner._reference = copy(owner._reference)
                 owner._reference.owner = owner
-        result = getattr(owner, operation)(*args)
-        if owner is not self:
-            self.last_execution_stats = owner.last_execution_stats
-            self._snapshot_d2h_bytes = owner._snapshot_d2h_bytes
-        return result
+        return getattr(owner, operation)(*args)
 
     def _execute_into(self, value, output, is_project):
         self.last_execution_stats = None
-        self._snapshot_d2h_bytes = 0
+        _reset_snapshot_d2h_bytes(self)
         if self._reference is not None and self.world_size > 1:
             error = None
             try:
@@ -2884,7 +2907,10 @@ class Projector:
         self._agree_geometry_layout()
         if self.detector_surface is None:
             if plan is not None:
-                self._snapshot_d2h_bytes += sum(value.numel() * value.element_size() for value in self._learnable if value.is_cuda)
+                _add_snapshot_d2h_bytes(
+                    self,
+                    sum(value.numel() * value.element_size() for value in self._learnable if value.is_cuda),
+                )
             return None, tuple(component.clone() if plan is None or component.device.type == "cpu"
                                else component.to(device="cpu", copy=True)
                                for component in self._learnable)
@@ -2934,9 +2960,12 @@ class Projector:
                                       for value in values)
                 spec = self._surface_spec(frames, offsets)
                 metadata = (tuple(offsets.shape), str(offsets.dtype))
-            self._snapshot_d2h_bytes += sum(value.numel() * value.element_size()
-                                            for value, snapshot in zip(values, snapshots)
-                                            if value.is_cuda and not snapshot.is_cuda)
+            _add_snapshot_d2h_bytes(
+                self,
+                sum(value.numel() * value.element_size()
+                    for value, snapshot in zip(values, snapshots)
+                    if value.is_cuda and not snapshot.is_cuda),
+            )
         except (TypeError, ValueError, RuntimeError) as failure:
             error = failure
         self._partition.preflight(error, metadata, cache_key="surface snapshot",

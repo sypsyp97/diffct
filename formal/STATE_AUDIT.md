@@ -12,9 +12,9 @@ The repair cohort is runtime store failure propagation, analytical weight/output
 
 | State owner | Retained facts and transitions | Relevant existing verification / audit conclusion |
 |---|---|---|
-| `pipeline._HostSlot` | Pinned buffer, pending event and deferred drain: reserve → copy → wait → consume → reuse | `test_transfer_pipeline`, `test_transfer_retirement_lifetimes`, `test_completed_transfer_reuse` |
-| `pipeline._DevicePipeline` | Captured producer/upload/compute/download streams; retained transfer tensors and completion events; close drains and releases | `test_cuda_sink_lifetimes`, `test_output_pipeline_overlap`, `test_execution_buffers`; single-card runtime checked |
-| `pipeline._TransferPipeline` | Lazy device-pipe ownership; context closes every created pipe even on error | Transfer suites; no new defect reproduced |
+| `pipeline._HostSlot` | Explicit `_SlotPhase` (`idle` → `reserved` → `upload_pending` / `download_pending` → `draining` → `idle` / `closed`) guarding event sync, drain execution and re-entry | `test_transfer_pipeline`, `test_transfer_retirement_lifetimes`, `test_completed_transfer_reuse`, `test_execution_state_ownership{,_gpu}` |
+| `pipeline._DevicePipeline` | Explicit `_PipelinePhase` (`open` → `closing` → `closed`), captured streams, retained transfer tensors and ordered slot close/resource release | `test_cuda_sink_lifetimes`, `test_output_pipeline_overlap`, `test_execution_buffers`, `test_execution_state_ownership{,_gpu}` |
+| `pipeline._TransferPipeline` | Explicit `_PipelinePhase`, lazy device-pipe ownership, idempotent `close()` and error-preserving context exit | Transfer suites, `test_execution_state_ownership{,_gpu}` |
 | `chunking` | Immutable plan; live allocator fraction/cache/stream observations determine admission | `test_allocator_capacity`, `test_plan_memory_bounds`; finite admission models |
 | `storage.TensorStore` | Caller tensor survives detached reads and overwrite/accumulate writes | `test_block_storage`; numerical exceptions require parent agreement |
 | `storage.NpyStore` | Exclusive create → mapped access → explicit flush; mapping persists as store owner | `test_block_storage`, checkpoint tests; no explicit close API promised |
@@ -26,7 +26,7 @@ The repair cohort is runtime store failure propagation, analytical weight/output
 | `Projector` constructor/call owner | Detached static frames or live learnable references; override and parameterized-surface owner copies isolate outstanding graphs | `test_call_trajectory`, `test_live_trajectory_validation`, `test_surface_parameter_updates` |
 | Fixed geometry cache | Device/view-slice key; stage and record readiness; hit waits and records consumer stream | `test_projector_geometry_devices`, native GPU suites; fixed constructor geometry is cloned |
 | Schedule cache | Workload/budget/layout identity → pilot → selected metadata; collective selection bypasses local reuse | `test_execution_schedules`, `test_reconstruction_work_reuse` |
-| Execution statistics | Reset before call; publish after success; error must leave no successful report | Runtime store failure regression cohort |
+| Execution statistics | Per-thread caller-owned `ExecutionRecord` (`_ExecutionPhase`, weak owner reference, per-execution snapshot D2H counter) plus compatibility `last_execution_stats` view; stale/higher-order backward cannot overwrite newer calls; bound clones preserve caller owner | `test_execution_state_ownership{,_gpu}`, `ReportOwnership.tla` |
 | Native autograd Functions | Saved tensor version/lifetime, dimensions and spacings; matched data adjoints; explicit geometry second-derivative rejection | `test_gradcheck`, `test_geometry_autograd`, native geometry/surface suites |
 | `ParameterizedSurface` | Sampler and parameter references; invocation captures Python wrapper; execution snapshots tensors for replay | Surface snapshot, saved-budget and replay tests; nonparameter sampler configuration must remain immutable |
 | Low-level analytical autograd | Private cloned geometry/isocenter; gather/transpose contexts alternate for data derivatives | `test_analytical_autograd`; not a proof of GPU floating-point behavior |
@@ -37,15 +37,15 @@ The repair cohort is runtime store failure propagation, analytical weight/output
 | CGLS recurrence | `x,s,p,r,q,gamma`, norm/history/count; checkpoint and callback after iteration update | Solver and checkpoint suites; user selected read-only callback iterates; new tests reject changes before the next numerical call |
 | SIRT recurrence | Iterate, cached row/column normalizers and residual; callbacks/resume force residual recomputation | `test_reconstruction_work_reuse`, `test_solver_api` |
 | TV optimizer | Leaf iterate, Adam moments/step, scoped gradient graph, clamp and history; resume restores state | Solver/TV/checkpoint suites |
-| Mapped CGLS workspace | Fresh directory admission → mapped states → bounded recurrence → flush/checkpoint/callback | `test_block_cgls`, `test_cgls_state_admission`, `test_solver_collective_failures` |
-| Checkpoint persistence | Signature/fingerprints; exclusive rank directories; all arrays flushed before atomic metadata publication and rank agreement | `test_solver_checkpoint_edges`, `test_checkpoint_metadata_validation` |
+| Mapped CGLS workspace | Fresh directory admission → mapped states → bounded recurrence with `solver_io_phase` gating on every local read/update/norm/flush before collectives → flush/checkpoint/callback | `test_block_cgls`, `test_cgls_state_admission`, `test_solver_collective_failures`, `test_mapped_solver_io_and_checkpoint`, `MappedSolverIO.tla` |
+| Checkpoint persistence | Explicit `_CheckpointPhase` / `_CheckpointAttempt` (`init` → `staging` → `stage_agree` → `publishing` → `publish_agree` → `committed` or `cleanup` → `aborted`); exclusive rank directories; attempt-created-only layered cleanup on agreed failure with cross-rank reporting of cleanup failures and leftover paths | `test_solver_checkpoint_edges`, `test_checkpoint_metadata_validation`, `test_mapped_solver_io_and_checkpoint`, `MappedSolverIO.tla` |
 | Solver callback control | Exceptions and literal-False stop agree before next numerical work | `test_solver_collective_failures`; CGLS mutation rejection takes precedence over a callback returning `False`; SIRT/TV retain their existing mutation behavior |
 | TV halo context | Captured peer ownership/device/face shape; forward exchange, backward opposite face gradient | `test_spatial_partition`, TV tests; NCCL-specific paths remain hardware gated |
 | Analytical execution | Constructor snapshots geometry and derives angles; retained weight tensors reread per tile; bounded filter/gather then group sum | Reproduced output/projection-weight alias corrupts later tiles; numerical I/O errors also need collective agreement |
 | Analytical participation | Bundled input-gradient node fixes collective order, including empty ranks | `test_analytical_distribution`, `test_analytical_autograd` |
 | Search engine | Cached index promise; model off/idle/loading/ready/error; worker fallback; one pending request ID and persistent preferences | Existing browser ordering/cancellation/error suites; cross-widget cancellation reproduced |
 | Search widget | Query ticket, debounce timer, keyword/semantic results, pending flag, expansion and keyboard focus | Current canceled request must settle; obsolete request must not clear newer pending state |
-| Search worker | Extractor, latest queued query, busy flag, download counters and pinned/config-caching fetch closure | Existing single-load, cancellation and leak browser tests; only latest queued query retained by design |
+| Search worker | Explicit phase (`idle` / `loading` / `ready` / `draining` / `fallback` / `failed`), extractor, latest queued query, download counters and terminal close cleanup | `worker-lifecycle.spec.mjs`, `SearchWorker.tla`, existing single-load/cancellation/leak browser tests |
 | Search core/build | Index vector views/BM25/page maps; build-only extractor and quantization work buffers | Pure ranking functions and build-time state; no new defect reproduced |
 
 ## Source-backed questions kept visible
@@ -76,6 +76,10 @@ The repair cohort is runtime store failure propagation, analytical weight/output
 | `AnalyticalAlias.small` | Five semantic input kinds, three byte-footprint classes, two tiles | 93 / 78 | 6 |
 | `SearchCancel.positive` | Two hosts, two nonreused tickets each, four requests | 251545 / 64613 | 19 |
 | `CglsCallback.positive` | Two ranks, two iterations, absent/observer/mutator/raising callbacks | 566 / 429 | 9 |
+| `ReportOwnership.positive` | One thread, two generations, bound/uninstrumented/second-order backward, weak fairness termination | 2941 / 1549 | — |
+| `ReportOwnership.threads` | Two threads with `ThreadSymmetry`, two generations each, safety invariants | 35465 / 11827 | — |
+| `MappedSolverIO.positive` | Two ranks, two attempts, all local I/O & checkpoint staging/publish/preexisting/cleanup-failure faults, layered cleanup & retry liveness | 1828 / 1395 | — |
+| `SearchWorker.positive` | Message budget 4, duplicate loads, coalesced embeds, WebGPU load/embed fallback & fatal errors | 437 / 153 | — |
 
 The CGLS tests cover integer/complex storage replacement, one-rank observers, equal-byte CPU-to-CUDA migration, independent nondefault groups, operators without optional distributed metadata and stores without optional device metadata. The final helper passed **62 CPU tests** with real Gloo subprocess coverage at **13/13 executable lines and 6/6 branch outcomes**, with no exclusions. A separate physical CUDA cohort passed **5 cases**, including all four device-migration paths. Both accepted CGLS callsite opt-ins and the device-comparison check have actual-source negative controls. The two disjoint-group cases are runtime evidence beyond the finite model's single two-rank group. Checks do not sandbox post-return writes or mutate-then-restore operations.
 

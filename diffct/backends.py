@@ -12,7 +12,7 @@ import torch.distributed as dist
 from torch.autograd import forward_ad
 
 from .chunking import _memory_lower_bounds
-from .utils import _publish_stats_into, _stats_view, _work_dtype
+from .utils import _active_execution_record, _execution_backward, _work_dtype
 from .distribution import control_status
 from .streaming import _store_phase, _store_rounds
 from .surfaces import ParameterizedSurface
@@ -222,7 +222,7 @@ class _PortableApply(torch.autograd.Function):
         ctx.reference, ctx.is_project = reference, is_project
         ctx.reduce_cotangent = reduce_cotangent
         ctx.dtype = tensor.dtype
-        ctx.stats_view = _stats_view()
+        ctx.execution = _active_execution_record()
         ctx.geometry_grad = _PortableApply._geometry_grad_needed(reference.owner, ctx.needs_input_grad[6:])
         ctx.save_for_backward(tensor if ctx.geometry_grad else None, *geometry)
         ctx.save_for_forward(tensor, *geometry)
@@ -256,8 +256,8 @@ class _PortableApply(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, cotangent):
-        # Autograd can run this on a device thread; report to the forward's thread.
-        with _publish_stats_into(ctx.stats_view):
+        # Autograd can run this on a device thread; report into the forward's execution record.
+        with _execution_backward(ctx.execution):
             return _PortableApply._backward(ctx, cotangent)
 
     @staticmethod
@@ -1133,7 +1133,8 @@ class ReferenceProjector:
 
     def _geometry_grad(self, tensor, cotangent, is_project, reduce_cotangent, geometry):
         owner = self.owner
-        stats = self._stats(is_project)
+        owner.last_execution_stats = None
+        started = time.perf_counter()
         failure = _NumericalFailure(owner.world_size > 1)
         # Output replicas contribute one cotangent SUM before local ray math.
         output_shape = owner.projection_shape if is_project else owner.volume_shape
@@ -1150,6 +1151,8 @@ class ReferenceProjector:
         else:
             budget = tuple(None if limit is None else limit // _GEOMETRY_WORK_FACTOR for limit in budget)
             plan = self._work_chunks(batch_elements, budget)
+        stats = self._stats(is_project, plan)
+        stats["operation"] = "geometry_vjp"
         # One cotangent-sized buffer is outside the work budget. Clone before
         # reshaping so a strided cotangent cannot create a second full copy.
         # Replicated sums replace disjoint batches or tiles in that same buffer.
@@ -1245,6 +1248,7 @@ class ReferenceProjector:
                                     weights_flat, -1, self._transfer(rays, weights_flat.device),
                                 ), device, stats)
                                 accumulate(((selected * lengths).sum(-1) * weights).sum(), leaves, gradients)
+                                stats["ray_tile_pairs"] += 1
 
                         failure.attempt(pairs)
                 else:
@@ -1269,6 +1273,7 @@ class ReferenceProjector:
                                 weights = torch.index_select(weights, -1, indices.flatten()).reshape(
                                     *part, *indices.shape)
                                 accumulate((local[..., None] * lengths * weights).sum(), rays, ray_gradients)
+                                stats["ray_tile_pairs"] += 1
                             accumulate((origins * ray_gradients[0]).sum() + (directions * ray_gradients[1]).sum(),
                                        leaves, gradients)
 
@@ -1286,6 +1291,8 @@ class ReferenceProjector:
             result.append(failure.attempt(lambda: torch.cat(pieces).reshape_as(value) if pieces
                                           else torch.zeros_like(value)))
         owner._partition.settle(failure.error)
+        stats["elapsed_seconds"] = time.perf_counter() - started
+        owner.last_execution_stats = stats
         return tuple(result)
 
     def into(self, source, sink, is_project):

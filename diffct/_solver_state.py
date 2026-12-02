@@ -1,10 +1,14 @@
 """Bounded solver state, owned reductions and complete checkpoint publication."""
 
+from contextlib import contextmanager, suppress
+from enum import Enum
 import hashlib
 import json
 import math
 import numbers
+import os
 from pathlib import Path
+import shutil
 
 import torch
 import torch.distributed as dist
@@ -44,6 +48,25 @@ def agreement(operator, error=None, token=None, *, cache_key=None):
                   mismatch=mismatch)
 
 
+@contextmanager
+def solver_io_phase(operator):
+    """Agree local solver I/O failures across ranks before the next collective."""
+    world = getattr(operator, "world_size", 1)
+    if world == 1:
+        yield
+        return
+    error = None
+    try:
+        yield
+    except Exception as caught:
+        error = caught
+    partition = getattr(operator, "_partition", None)
+    if partition is not None:
+        partition.preflight(error)
+    else:
+        preflight(error, process_group=operator.process_group, world_size=world)
+
+
 def owns_values(operator, kind):
     """Select one copy of each physical ray or voxel for scalar reductions."""
     partition = getattr(operator, "partition", "views")
@@ -70,21 +93,19 @@ def scalar_sum(operator, value, kind, *, return_tensor=False):
     return float(value)
 
 
-def squared_norm(operator, value, kind, elements=1048576, *, return_tensor=False):
-    store = TensorStore(value) if isinstance(value, torch.Tensor) else value
-    # Scale every block by its own peak before squaring and track the
-    # running maximum on the device: unscaled FP32 squares overflow for
-    # large measurements and underflow for tiny geometries.
-    device = getattr(store, "device", torch.device("cpu"))
-    if _work_dtype(device) == torch.float64:
-        total = torch.zeros((), dtype=torch.float64, device=device)
-        if owns_values(operator, kind):
-            for selected in _fragments(tuple(store.shape), elements):
-                # Clone even an FP64 view: norms must never alter caller measurements.
-                block = store.read(selected).to(dtype=torch.float64).clone()
-                # Preserve the block reductions and their sequential FP64 order.
-                total.add_(block.square_().sum().to(device=total.device))
-        return scalar_sum(operator, total, kind, return_tensor=return_tensor)
+def _accumulate_scaled_block(peak, total, block):
+    if not block.numel():
+        return peak, total
+    block_peak = block.detach().abs().amax()
+    safe = torch.where(block_peak > 0, block_peak, torch.ones_like(block_peak))
+    combined = torch.maximum(peak, block_peak)
+    guard = torch.where(combined > 0, combined, torch.ones_like(combined))
+    updated = (total * (peak / guard).square()
+               + (block.detach() / safe).square().sum() * (block_peak / guard).square())
+    return combined, updated
+
+
+def _scaled_squared_norm(store, elements, device):
     # FP32 devices (MPS): squares of large measurements overflow and tiny
     # geometries underflow, so every block is rescaled by its peak and the
     # running sum follows the largest peak seen. All block math stays on the
@@ -92,20 +113,38 @@ def squared_norm(operator, value, kind, elements=1048576, *, return_tensor=False
     # budget, and their product leaves FP32 before it can overflow.
     peak = torch.zeros((), device=device, dtype=torch.float32)
     total = torch.zeros((), device=device, dtype=torch.float32)
-    if owns_values(operator, kind):
-        for selected in _fragments(tuple(store.shape), elements):
-            block = store.read(selected)
-            if not block.numel():
-                continue
-            block_peak = block.detach().abs().amax()
-            safe = torch.where(block_peak > 0, block_peak, torch.ones_like(block_peak))
-            combined = torch.maximum(peak, block_peak)
-            guard = torch.where(combined > 0, combined, torch.ones_like(combined))
-            total = (total * (peak / guard).square()
-                     + (block.detach() / safe).square().sum() * (block_peak / guard).square())
-            peak = combined
-    return scalar_sum(operator, peak.item() ** 2 * total.item(), kind,
-                      return_tensor=return_tensor)
+    for selected in _fragments(tuple(store.shape), elements):
+        peak, total = _accumulate_scaled_block(peak, total, store.read(selected))
+    return peak.item() ** 2 * total.item()
+
+
+def _local_squared_norm(operator, value, kind, elements=1048576):
+    store = TensorStore(value) if isinstance(value, torch.Tensor) else value
+    # Scale every block by its own peak before squaring and track the
+    # running maximum on the device: unscaled FP32 squares overflow for
+    # large measurements and underflow for tiny geometries.
+    device = getattr(store, "device", torch.device("cpu"))
+    if _work_dtype(device) == torch.float64:
+        local = torch.zeros((), dtype=torch.float64, device=device)
+        if owns_values(operator, kind):
+            for selected in _fragments(tuple(store.shape), elements):
+                # Clone even an FP64 view: norms must never alter caller measurements.
+                block = store.read(selected).to(dtype=torch.float64).clone()
+                # Preserve the block reductions and their sequential FP64 order.
+                local.add_(block.square_().sum().to(device=local.device))
+        return local
+    return _scaled_squared_norm(store, elements, device) if owns_values(operator, kind) else 0.0
+
+
+def squared_norm(operator, value, kind, elements=1048576, *, return_tensor=False, before=None):
+    if isinstance(value, torch.Tensor) and before is None:
+        local = _local_squared_norm(operator, value, kind, elements)
+    else:
+        with solver_io_phase(operator):
+            if before is not None:
+                before()
+            local = _local_squared_norm(operator, value, kind, elements)
+    return scalar_sum(operator, local, kind, return_tensor=return_tensor)
 
 
 def copy_blocks(source, target, elements):
@@ -358,43 +397,242 @@ def load_checkpoint(operator, directory, expected, iterations, elements, names):
     return saved, states
 
 
-def save_checkpoint(operator, directory, states, metadata, iteration, history, measurement_norm, elements, **scalars):
-    error, manifest, rank = None, {}, None
+class _CheckpointPhase(str, Enum):
+    INIT = "init"
+    STAGING = "staging"
+    STAGE_AGREE = "stage_agree"
+    PUBLISHING = "publishing"
+    PUBLISH_AGREE = "publish_agree"
+    COMMITTED = "committed"
+    CLEANUP = "cleanup"
+    ABORTED = "aborted"
+
+    def __str__(self):
+        return self.value
+
+
+_CHECKPOINT_TRANSITIONS = {
+    _CheckpointPhase.INIT: (_CheckpointPhase.STAGING,),
+    _CheckpointPhase.STAGING: (_CheckpointPhase.STAGE_AGREE,),
+    _CheckpointPhase.STAGE_AGREE: (_CheckpointPhase.PUBLISHING, _CheckpointPhase.CLEANUP),
+    _CheckpointPhase.PUBLISHING: (_CheckpointPhase.PUBLISH_AGREE,),
+    _CheckpointPhase.PUBLISH_AGREE: (_CheckpointPhase.COMMITTED, _CheckpointPhase.CLEANUP),
+    _CheckpointPhase.CLEANUP: (_CheckpointPhase.ABORTED,),
+    _CheckpointPhase.COMMITTED: (),
+    _CheckpointPhase.ABORTED: (),
+}
+
+
+def _close_npy_store(store):
+    array = getattr(store, "_array", None)
+    if array is None:
+        return
+    mmap = getattr(array, "_mmap", None)
+    if mmap is not None:
+        mmap.close()
+    store._array = None
+
+
+def _mkdir_tracked(step, created=None):
+    """Create missing directories up to ``step``, recording only newly created paths."""
+    if created is None:
+        created = []
+    missing = []
+    current = step
+    depth = 0
+    while current != current.parent and not current.exists():
+        missing.append((depth, current))
+        current = current.parent
+        depth += 1
+    for level, path in reversed(missing):
+        try:
+            path.mkdir()
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+        else:
+            created.append((level, path))
+    return created
+
+
+def _cleanup_parent_dirs(created_dirs, world, group, *, local_cleanup_failed=False):
+    """Remove attempt-created empty parent directories bottom-up using rmdir only."""
+    levels = max((depth + 1 for depth, _ in created_dirs), default=0)
+    any_cleanup_failed = bool(local_cleanup_failed)
+    if world > 1:
+        levels, failed = control_status(
+            (levels, int(any_cleanup_failed)), process_group=group, world_size=world,
+        )
+        any_cleanup_failed = bool(failed)
+    by_depth = dict(created_dirs)
+    for depth in range(levels):
+        if depth in by_depth:
+            with suppress(OSError):
+                by_depth[depth].rmdir()
+        if world > 1:
+            control_status((0,), process_group=group, world_size=world)
+    return any_cleanup_failed
+
+
+def _format_cleanup_error(caught):
+    detail = str(caught)
+    if (isinstance(caught, OSError) and caught.errno is None
+            and caught.strerror is None and caught.args):
+        message = str(caught.args[0])
+        if message and message not in detail:
+            detail = f"{message} ({detail})"
+    return f"{type(caught).__name__}: {detail}"
+
+
+def _cleanup_rank_dir(rank_dir, rank):
     try:
-        step = Path(directory).resolve() / f"step-{iteration:06d}"
-        step.mkdir(parents=True, exist_ok=True)
-        rank = step / f"rank-{getattr(operator, 'rank', 0):05d}"
-        if rank.exists():
-            # Replacing a published step in place could destroy it on a
-            # failed write, and ranks cannot roll back together.
-            raise ValueError(f"checkpoint {rank} already exists; use a new checkpoint_directory "
-                             "or pass resume= to continue from it")
-        rank.mkdir()
-        for name, source in states.items():
-            source = TensorStore(source.detach()) if isinstance(source, torch.Tensor) else source
-            target = NpyStore.create(rank / f"{name}.npy", source.shape, dtype=source.dtype)
-            copy_blocks(source, target, elements)
-            target.flush()
-            manifest[name] = dict(shape=list(source.shape), dtype=str(source.dtype), fingerprint=fingerprint(target, elements))
-    except (OSError, ValueError, TypeError) as caught:
-        error = caught
-    # All owned states on every rank are written and flushed before any rank
-    # atomically publishes the metadata marking a completed iteration.
-    agreement(operator, error, (iteration, history))
-    error = None
-    try:
-        document = dict(metadata, iteration=iteration, residual_history=history,
-                        measurement_norm=measurement_norm, states=manifest, **scalars)
-        temporary = rank / "metadata.tmp"
-        with temporary.open("x", encoding="utf-8") as file:
-            json.dump(document, file)
-            file.flush()
-        temporary.replace(rank / "metadata.json")
+        shutil.rmtree(rank_dir)
+    except FileNotFoundError:
+        pass
     except Exception as caught:
-        error = caught
-    # A failed metadata write/rename must stop every rank before another
-    # projection or callback can enter a numerical collective.
-    agreement(operator, error, iteration)
+        return rank, str(rank_dir), _format_cleanup_error(caught)
+    try:
+        os.lstat(rank_dir)
+    except FileNotFoundError:
+        return None
+    except Exception as caught:
+        return rank, str(rank_dir), _format_cleanup_error(caught)
+    return rank, str(rank_dir), "rank directory still exists after cleanup"
+
+
+class _CheckpointAttempt:
+    """Explicit lifecycle state machine for one collective checkpoint save."""
+
+    def __init__(self, operator=None, directory=None, iteration=None):
+        self.phase = _CheckpointPhase.INIT
+        self.operator = operator
+        self.directory = directory
+        self.iteration = iteration
+        self.created_dirs = []
+        self.rank_dir = None
+        self.created_rank = False
+        self.manifest = {}
+
+    def transition(self, target):
+        try:
+            target_phase = _CheckpointPhase(target)
+        except ValueError as error:
+            raise RuntimeError(
+                f"illegal checkpoint phase {target!r} from {self.phase.value!r}"
+            ) from error
+        if target_phase not in _CHECKPOINT_TRANSITIONS[self.phase]:
+            raise RuntimeError(
+                f"illegal checkpoint transition from {self.phase.value!r} to {target_phase.value!r}"
+            )
+        self.phase = target_phase
+        return self.phase
+
+    def stage(self, states, elements):
+        self.transition(_CheckpointPhase.STAGING)
+        try:
+            step = Path(self.directory).resolve() / f"step-{self.iteration:06d}"
+            _mkdir_tracked(step, self.created_dirs)
+            rank = step / f"rank-{getattr(self.operator, 'rank', 0):05d}"
+            self.rank_dir = rank
+            if rank.exists() or rank.is_symlink():
+                # Replacing a published step in place could destroy it on a
+                # failed write, and ranks cannot roll back together.
+                raise ValueError(f"checkpoint {rank} already exists; use a new checkpoint_directory "
+                                 "or pass resume= to continue from it")
+            rank.mkdir()
+            self.created_rank = True
+            for name, source in states.items():
+                source = TensorStore(source.detach()) if isinstance(source, torch.Tensor) else source
+                target = NpyStore.create(rank / f"{name}.npy", source.shape, dtype=source.dtype)
+                try:
+                    copy_blocks(source, target, elements)
+                    target.flush()
+                    digest = fingerprint(target, elements)
+                finally:
+                    _close_npy_store(target)
+                self.manifest[name] = dict(shape=list(source.shape), dtype=str(source.dtype), fingerprint=digest)
+        except Exception as caught:
+            return caught
+        return None
+
+    def _abort(self, agreed_error):
+        cleanup_report = self.cleanup()
+        if cleanup_report is not None:
+            raise RuntimeError(
+                f"{agreed_error}; checkpoint cleanup failed, leftover checkpoint path(s): {cleanup_report}"
+            ) from agreed_error
+
+    def agree_stage(self, error, history):
+        # All owned states on every rank are written and flushed before any rank
+        # atomically publishes the metadata marking a completed iteration.
+        self.transition(_CheckpointPhase.STAGE_AGREE)
+        try:
+            agreement(self.operator, error, (self.iteration, history))
+        except Exception as agreed_error:
+            self._abort(agreed_error)
+            raise
+
+    def publish(self, metadata, history, measurement_norm, scalars):
+        self.transition(_CheckpointPhase.PUBLISHING)
+        try:
+            document = dict(metadata, iteration=self.iteration, residual_history=history,
+                            measurement_norm=measurement_norm, states=self.manifest, **scalars)
+            temporary = self.rank_dir / "metadata.tmp"
+            with temporary.open("x", encoding="utf-8") as file:
+                json.dump(document, file)
+                file.flush()
+            temporary.replace(self.rank_dir / "metadata.json")
+        except Exception as caught:
+            return caught
+        return None
+
+    def agree_publish(self, error):
+        # A failed metadata write/rename must stop every rank before another
+        # projection or callback can enter a numerical collective.
+        self.transition(_CheckpointPhase.PUBLISH_AGREE)
+        try:
+            agreement(self.operator, error, self.iteration)
+        except Exception as agreed_error:
+            self._abort(agreed_error)
+            raise
+        self.commit()
+
+    def commit(self):
+        self.transition(_CheckpointPhase.COMMITTED)
+
+    def cleanup(self):
+        self.transition(_CheckpointPhase.CLEANUP)
+        rank = getattr(self.operator, "rank", 0)
+        world = getattr(self.operator, "world_size", 1)
+        group = getattr(self.operator, "process_group", None)
+        local_failure = (
+            _cleanup_rank_dir(self.rank_dir, rank)
+            if self.created_rank and self.rank_dir is not None else None
+        )
+        any_failed = _cleanup_parent_dirs(
+            self.created_dirs, world, group, local_cleanup_failed=local_failure is not None,
+        )
+        self.transition(_CheckpointPhase.ABORTED)
+        if not any_failed:
+            return None
+        if world == 1:
+            failures = [local_failure]
+        else:
+            failures = [None] * world
+            dist.all_gather_object(failures, local_failure, group=group)
+        return "; ".join(
+            f"rank {failed_rank} ({path}): {detail}"
+            for entry in failures if entry is not None
+            for failed_rank, path, detail in (entry,)
+        )
+
+
+def save_checkpoint(operator, directory, states, metadata, iteration, history, measurement_norm, elements, **scalars):
+    attempt = _CheckpointAttempt(operator, directory, iteration)
+    stage_error = attempt.stage(states, elements)
+    attempt.agree_stage(stage_error, history)
+    publish_error = attempt.publish(metadata, history, measurement_norm, scalars)
+    attempt.agree_publish(publish_error)
 
 
 def callbacks_enabled(operator, callback):
