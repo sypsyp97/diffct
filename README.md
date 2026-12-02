@@ -13,6 +13,7 @@
   <a href="https://pypi.org/project/diffct/"><img src="https://img.shields.io/pypi/v/diffct.svg?style=flat-square&logo=pypi&logoColor=white" alt="PyPI version"></a>
   <a href="https://sypsyp97.github.io/diffct/"><img src="https://img.shields.io/github/actions/workflow/status/sypsyp97/diffct/docs.yml?branch=main&label=docs&style=flat-square" alt="Documentation"></a>
   <a href="https://github.com/sypsyp97/diffct/actions"><img src="https://img.shields.io/github/actions/workflow/status/sypsyp97/diffct/ci.yml?branch=main&label=CI&style=flat-square" alt="CI/CD"></a>
+  <a href="https://musetee.org/playgrounds/diffct.html"><img src="https://img.shields.io/badge/Playground-Interactive_Lab-ea580c?style=flat-square" alt="Interactive Playground"></a>
   <a href="https://deepwiki.com/sypsyp97/diffct"><img src="https://raw.githubusercontent.com/sypsyp97/diffct/main/docs/assets/deepwiki-badge.svg" alt="Ask DeepWiki"></a>
 </p>
 
@@ -35,6 +36,9 @@
 </p>
 
 > **Version 2.x** uses per-view trajectories. Code written for 1.x needs [migration](https://sypsyp97.github.io/diffct/migration.html). This README tracks the source checkout. Features under [Unreleased](https://github.com/sypsyp97/diffct/blob/main/CHANGELOG.md#unreleased) require installation from source.
+
+> [!TIP]
+> **Interactive Mechanism Playground (Browser, Zero Install):** Paint a CT phantom to run live cell-constant Siddon forward/adjoint projection and compare `Aᵀy`, FBP, CGLS, and TV reconstruction, orbit 3D trajectories & curved detectors (`ParameterizedSurface`), and watch exact face-crossing geometry VJP gradients heal misaligned double-edge artifacts → [**Launch Interactive Playground ↗**](https://musetee.org/playgrounds/diffct.html)
 
 ## CT operators
 
