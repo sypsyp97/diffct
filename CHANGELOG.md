@@ -7,36 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.3] - 2026-12-02
+
 ### Added
 
+- `Projector.last_execution` exposes a caller-owned per-thread execution handle
+  (`generation`, `owner`, `phase`, `forward_stats`, `backward_stats`,
+  `latest_stats`) that preserves caller attribution across bound-trajectory and
+  `ParameterizedSurface` calls and isolates stale or higher-order autograd
+  backward passes from newer forward reports; `last_execution_stats` remains a
+  compatibility view ([#92](https://github.com/sypsyp97/diffct/pull/92)).
 - Optional `diffct[dicom]` reader for sparse DICOM-CT-PD projections and
   `clinical_geometry` for measured cylindrical detectors and flying focal
-  spots on CPU or GPU. The clinical gallery uses the scan's water calibration.
+  spots on CPU or GPU. The clinical gallery uses the scan's water calibration
+  ([#82](https://github.com/sypsyp97/diffct/pull/82)).
 - Mayo 2016/2020 public dataset helpers in `diffct.mayo`: patient folder
   discovery, `load_mayo_case` returning `ClinicalScan` plus the vendor
   reference image series, `read_dicom_ct_images` with HU conversion, and
-  `attenuation_to_hu`/`hu_to_attenuation` water calibration in both directions.
+  `attenuation_to_hu`/`hu_to_attenuation` water calibration in both directions
+  ([#84](https://github.com/sypsyp97/diffct/pull/84),
+  [#88](https://github.com/sypsyp97/diffct/pull/88)).
 - `probe_dicom_ct_pd` reads only CT-PD headers with `stop_before_pixels=True`
   and returns file-count, detector, manufacturer and manufacturer-model
   metadata for cohort selection. `ClinicalScan.manufacturer_model_name`
-  exposes the optional DICOM manufacturer model as a constant series property.
+  exposes the optional DICOM manufacturer model as a constant series property
+  ([#88](https://github.com/sypsyp97/diffct/pull/88)).
 
 ### Changed
 
 - DICOM-CT-PD projection reading accepts `.ima` as well as `.dcm`, unwraps the
   instance-sorted scan angles, and writes pixels into one preallocated array
-  rather than forming a second full `np.stack` copy.
+  rather than forming a second full `np.stack` copy
+  ([#88](https://github.com/sypsyp97/diffct/pull/88)).
 
 ### Fixed
 
-- Mayo 2020 folder discovery chooses deterministically when several candidate
-  folders match the same dose/kind classification.
-- The CPU test suite runs against a plain wheel without a CUDA runtime. CI
-  checks the full suite both with and without the `cu12` extra.
+- Distributed mapped CGLS (`cgls_into`) gates rank-local store reads, updates,
+  mapped norm reads and flushes before the next collective or return so a local
+  I/O failure raises promptly on every rank while keeping the parent process
+  group reusable. Pure-tensor `squared_norm` skips I/O gating so `cgls`, `sirt`
+  and `tv_reconstruction` add no extra control collectives. Failed checkpoint
+  staging or publication attempts clean up only attempt-created directories so
+  clean aborts can be retried on the same step, and raise a chained
+  `RuntimeError` across all ranks naming leftover rank directory paths if
+  cleanup or its protected post-cleanup `os.lstat` check fails. Explicit
+  transfer pipeline and search worker lifecycle phases prevent stale re-entry
+  and duplicate loads ([#92](https://github.com/sypsyp97/diffct/pull/92)).
 - The read-only check on a `cgls` callback no longer copies the whole iterate
   to the host. It compares a checksum computed on the iterate's own device and
   reads back one flag, so a CUDA solve with a callback makes at most three
-  small readbacks per iteration.
+  small readbacks per iteration
+  ([#81](https://github.com/sypsyp97/diffct/pull/81)).
+- Portable projector backward accepts undefined output gradients, including
+  the default `torch.autograd.gradcheck` checks, while keeping distributed
+  backward collectives in lockstep
+  ([#80](https://github.com/sypsyp97/diffct/pull/80)).
+- Native 2D parallel projection and backprojection with scalar voxel spacing
+  now normalize ray directions, matching per-axis spacing and the portable
+  backend for non-unit directions. Ray-direction gradients have no radial
+  component, consistently differentiating only the direction of each ray
+  ([#79](https://github.com/sypsyp97/diffct/pull/79)).
+- `cgls` and `cgls_into` report `converged=True` with reason
+  `"normal equations satisfied"` when the normal-equation residual `Aᵀr` is
+  exactly zero, reserving `"normal equation breakdown"` for nonzero `Aᵀr`
+  whose search direction projects to zero
+  ([#78](https://github.com/sypsyp97/diffct/pull/78)).
+- `angular_integration_weights` integrates wrapped short scans over their
+  acquired arc rather than treating them as full turns when the unacquired
+  gap is clearly larger than the view spacing
+  ([#77](https://github.com/sypsyp97/diffct/pull/77)).
+- Mayo 2020 folder discovery chooses deterministically when several candidate
+  folders match the same dose/kind classification
+  ([#88](https://github.com/sypsyp97/diffct/pull/88)).
+- The CPU test suite runs against a plain wheel without a CUDA runtime. CI
+  checks the full suite both with and without the `cu12` extra
+  ([#76](https://github.com/sypsyp97/diffct/pull/76)).
+
+### Documentation
+
+- Restructured the project README as a clinical CT reconstruction overview with
+  real DICOM-CT-PD examples ([#87](https://github.com/sypsyp97/diffct/pull/87)).
+- Documentation search keeps the semantic toggle available, reports model cache
+  status accurately, eliminates layout shifts, resolves color schemes before
+  first paint and prefetches documentation pages
+  ([#85](https://github.com/sypsyp97/diffct/pull/85),
+  [#90](https://github.com/sypsyp97/diffct/pull/90),
+  [#91](https://github.com/sypsyp97/diffct/pull/91)).
+- Documented `Projector.last_execution`, distributed mapped-solver I/O gating,
+  checkpoint cleanup and retry guarantees, and added TLA+ protocol models for
+  report ownership, mapped solver I/O and the search worker
+  ([#92](https://github.com/sypsyp97/diffct/pull/92)).
 
 ## [2.5.2] - 2026-11-15
 
