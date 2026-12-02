@@ -336,7 +336,11 @@ When a caught, collectively agreed staging or publication failure aborts a
 checkpoint attempt, each rank removes only directories created by that failed
 attempt (its rank directory, then empty attempt-created parent directories
 bottom-up after cross-rank synchronization), leaving earlier steps and
-pre-existing directories untouched so the failed step can be retried cleanly.
+pre-existing directories untouched. When cleanup succeeds on every rank, the
+failed step can be retried cleanly; if cleanup itself fails on any rank, every
+rank raises a `RuntimeError` chained from the original failure naming the
+cleanup error and leftover rank directory path(s) so operators can remove them
+manually before retrying the same step.
 Resume from the corresponding rank directory using `resume=...`; `iterations`
 is the total target, including saved steps. Complete CGLS/SIRT/Adam state and
 residual history are restored. Fingerprints bind the acquisition, measurements,

@@ -117,23 +117,32 @@ def _scaled_squared_norm(store, elements, device):
     return peak.item() ** 2 * total.item()
 
 
-def squared_norm(operator, value, kind, elements=1048576, *, return_tensor=False):
-    with solver_io_phase(operator):
-        store = TensorStore(value) if isinstance(value, torch.Tensor) else value
-        # Scale every block by its own peak before squaring and track the
-        # running maximum on the device: unscaled FP32 squares overflow for
-        # large measurements and underflow for tiny geometries.
-        device = getattr(store, "device", torch.device("cpu"))
-        if _work_dtype(device) == torch.float64:
-            local = torch.zeros((), dtype=torch.float64, device=device)
-            if owns_values(operator, kind):
-                for selected in _fragments(tuple(store.shape), elements):
-                    # Clone even an FP64 view: norms must never alter caller measurements.
-                    block = store.read(selected).to(dtype=torch.float64).clone()
-                    # Preserve the block reductions and their sequential FP64 order.
-                    local.add_(block.square_().sum().to(device=local.device))
-        else:
-            local = _scaled_squared_norm(store, elements, device) if owns_values(operator, kind) else 0.0
+def _local_squared_norm(operator, value, kind, elements=1048576):
+    store = TensorStore(value) if isinstance(value, torch.Tensor) else value
+    # Scale every block by its own peak before squaring and track the
+    # running maximum on the device: unscaled FP32 squares overflow for
+    # large measurements and underflow for tiny geometries.
+    device = getattr(store, "device", torch.device("cpu"))
+    if _work_dtype(device) == torch.float64:
+        local = torch.zeros((), dtype=torch.float64, device=device)
+        if owns_values(operator, kind):
+            for selected in _fragments(tuple(store.shape), elements):
+                # Clone even an FP64 view: norms must never alter caller measurements.
+                block = store.read(selected).to(dtype=torch.float64).clone()
+                # Preserve the block reductions and their sequential FP64 order.
+                local.add_(block.square_().sum().to(device=local.device))
+        return local
+    return _scaled_squared_norm(store, elements, device) if owns_values(operator, kind) else 0.0
+
+
+def squared_norm(operator, value, kind, elements=1048576, *, return_tensor=False, before=None):
+    if isinstance(value, torch.Tensor) and before is None:
+        local = _local_squared_norm(operator, value, kind, elements)
+    else:
+        with solver_io_phase(operator):
+            if before is not None:
+                before()
+            local = _local_squared_norm(operator, value, kind, elements)
     return scalar_sum(operator, local, kind, return_tensor=return_tensor)
 
 
@@ -445,11 +454,15 @@ def _mkdir_tracked(step, created=None):
     return created
 
 
-def _cleanup_parent_dirs(created_dirs, world, group):
+def _cleanup_parent_dirs(created_dirs, world, group, *, local_cleanup_failed=False):
     """Remove attempt-created empty parent directories bottom-up using rmdir only."""
     levels = max((depth + 1 for depth, _ in created_dirs), default=0)
+    any_cleanup_failed = bool(local_cleanup_failed)
     if world > 1:
-        levels, = control_status((levels,), process_group=group, world_size=world)
+        levels, failed = control_status(
+            (levels, int(any_cleanup_failed)), process_group=group, world_size=world,
+        )
+        any_cleanup_failed = bool(failed)
     by_depth = dict(created_dirs)
     for depth in range(levels):
         if depth in by_depth:
@@ -457,6 +470,25 @@ def _cleanup_parent_dirs(created_dirs, world, group):
                 by_depth[depth].rmdir()
         if world > 1:
             control_status((0,), process_group=group, world_size=world)
+    return any_cleanup_failed
+
+
+def _cleanup_rank_dir(rank_dir, rank):
+    try:
+        shutil.rmtree(rank_dir)
+    except FileNotFoundError:
+        pass
+    except Exception as caught:
+        detail = str(caught)
+        if (isinstance(caught, OSError) and caught.errno is None
+                and caught.strerror is None and caught.args):
+            message = str(caught.args[0])
+            if message and message not in detail:
+                detail = f"{message} ({detail})"
+        return rank, str(rank_dir), f"{type(caught).__name__}: {detail}"
+    if rank_dir.exists() or rank_dir.is_symlink():
+        return rank, str(rank_dir), "rank directory still exists after cleanup"
+    return None
 
 
 class _CheckpointAttempt:
@@ -514,14 +546,21 @@ class _CheckpointAttempt:
             return caught
         return None
 
+    def _abort(self, agreed_error):
+        cleanup_report = self.cleanup()
+        if cleanup_report is not None:
+            raise RuntimeError(
+                f"{agreed_error}; checkpoint cleanup failed, leftover checkpoint path(s): {cleanup_report}"
+            ) from agreed_error
+
     def agree_stage(self, error, history):
         # All owned states on every rank are written and flushed before any rank
         # atomically publishes the metadata marking a completed iteration.
         self.transition(_CheckpointPhase.STAGE_AGREE)
         try:
             agreement(self.operator, error, (self.iteration, history))
-        except Exception:
-            self.cleanup()
+        except Exception as agreed_error:
+            self._abort(agreed_error)
             raise
 
     def publish(self, metadata, history, measurement_norm, scalars):
@@ -544,8 +583,8 @@ class _CheckpointAttempt:
         self.transition(_CheckpointPhase.PUBLISH_AGREE)
         try:
             agreement(self.operator, error, self.iteration)
-        except Exception:
-            self.cleanup()
+        except Exception as agreed_error:
+            self._abort(agreed_error)
             raise
         self.commit()
 
@@ -554,12 +593,29 @@ class _CheckpointAttempt:
 
     def cleanup(self):
         self.transition(_CheckpointPhase.CLEANUP)
-        if self.created_rank and self.rank_dir is not None:
-            shutil.rmtree(self.rank_dir, ignore_errors=True)
+        rank = getattr(self.operator, "rank", 0)
         world = getattr(self.operator, "world_size", 1)
         group = getattr(self.operator, "process_group", None)
-        _cleanup_parent_dirs(self.created_dirs, world, group)
+        local_failure = (
+            _cleanup_rank_dir(self.rank_dir, rank)
+            if self.created_rank and self.rank_dir is not None else None
+        )
+        any_failed = _cleanup_parent_dirs(
+            self.created_dirs, world, group, local_cleanup_failed=local_failure is not None,
+        )
         self.transition(_CheckpointPhase.ABORTED)
+        if not any_failed:
+            return None
+        if world == 1:
+            failures = [local_failure]
+        else:
+            failures = [None] * world
+            dist.all_gather_object(failures, local_failure, group=group)
+        return "; ".join(
+            f"rank {failed_rank} ({path}): {detail}"
+            for entry in failures if entry is not None
+            for failed_rank, path, detail in (entry,)
+        )
 
 
 def save_checkpoint(operator, directory, states, metadata, iteration, history, measurement_norm, elements, **scalars):

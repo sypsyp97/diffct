@@ -380,9 +380,10 @@ def _cgls_into_iteration(operator, states, gamma, block_elements):
         update_blocks(states["r"], states["q"], -alpha, block_elements)
     operator.backproject_into(states["r"], states["s"])
     next_gamma = squared_norm(operator, states["s"], "volume", block_elements)
-    with solver_io_phase(operator):
-        update_blocks(states["p"], states["s"], 1., block_elements, next_gamma / gamma)
-    residual = math.sqrt(squared_norm(operator, states["r"], "rays", block_elements))
+    residual = math.sqrt(squared_norm(
+        operator, states["r"], "rays", block_elements,
+        before=lambda: update_blocks(states["p"], states["s"], 1., block_elements, next_gamma / gamma),
+    ))
     with solver_io_phase(operator):
         states["x"].flush()
     return "ok", next_gamma, residual

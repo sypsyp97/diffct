@@ -1013,3 +1013,481 @@ def test_checkpoint_attempt_rejects_illegal_transitions_and_names_a_phase(curren
     with pytest.raises(RuntimeError, match=re.compile(rf"\b(?:{names})\b", re.IGNORECASE)):
         attempt.transition(requested)
     assert attempt.phase is phase_type(current)
+
+
+def _is_checkpoint_path(path, target, dir_fd):
+    path = Path(path)
+    if dir_fd is None or path.is_absolute():
+        return path.absolute() == target
+    # shutil.rmtree can use a directory descriptor and a relative entry name.
+    return path.name == target.name and os.path.samestat(os.stat(path.parent, dir_fd=dir_fd), target.parent.stat())
+
+
+def _deny_checkpoint_removal(operation, target, error):
+    remove = getattr(os, operation)
+
+    def deny(path, *args, **kwargs):
+        if _is_checkpoint_path(path, target, kwargs.get("dir_fd")):
+            raise error
+        return remove(path, *args, **kwargs)
+
+    return _patch_fs(operation, deny)
+
+
+def _record_checkpoint_abort(call, original_error=None):
+    attempt_type = _solver_state._CheckpointAttempt
+    transition, cleanup_parents = attempt_type.transition, _solver_state._cleanup_parent_dirs
+    phases, parent_cleanup, extra_collectives = [], [], []
+    in_parent_cleanup = False
+    cause = {}
+
+    def observe_transition(attempt, target):
+        result = transition(attempt, target)
+        phases.append(attempt.phase.value)
+        return result
+
+    def observe_parent_cleanup(*args, **kwargs):
+        nonlocal in_parent_cleanup
+        parent_cleanup.append(phases[-1] if phases else None)
+        in_parent_cleanup = True
+        try:
+            return cleanup_parents(*args, **kwargs)
+        finally:
+            in_parent_cleanup = False
+
+    def observe_collective(name):
+        collective = getattr(dist, name)
+
+        def observe(*args, **kwargs):
+            if phases and phases[-1] in ("cleanup", "aborted") and not in_parent_cleanup:
+                extra_collectives.append(name)
+            return collective(*args, **kwargs)
+
+        return observe
+
+    def observe_cause():
+        try:
+            return call()
+        except Exception as error:
+            previous = error.__cause__
+            if previous is not None:
+                cause.update(type=type(previous).__name__, message=str(previous), original=previous is original_error)
+            raise
+
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(attempt_type, "transition", observe_transition))
+        stack.enter_context(mock.patch.object(_solver_state, "_cleanup_parent_dirs", observe_parent_cleanup))
+        for name in ("all_reduce", "all_gather_object", "all_gather", "barrier", "broadcast", "broadcast_object_list"):
+            stack.enter_context(mock.patch.object(dist, name, observe_collective(name)))
+        record = _observe_call(observe_cause, original_error)
+    return dict(record, cause=cause, phases=phases, parent_cleanup=parent_cleanup, extra_collectives=extra_collectives)
+
+
+def _assert_checkpoint_cleanup_errors(records, original, leftovers, *, distributed):
+    if distributed:
+        _assert_rejected(records, original)
+    for record in records:
+        assert record["error"] == "RuntimeError" and "checkpoint cleanup failed" in record["message"], records
+        assert original in record["message"], records
+        assert record["cause"] and original in record["cause"]["message"], records
+        if distributed:
+            assert record["cause"]["type"] == "ValueError", records
+            assert record["cause"]["message"].startswith("distributed solver agreement failed:"), records
+        else:
+            assert record["cause"]["original"], records
+        for path, error in leftovers.items():
+            assert str(path) in record["message"] and str(error) in record["message"], records
+        assert record["phases"][-2:] == ["cleanup", "aborted"], records
+        assert record["parent_cleanup"] == ["cleanup"], records
+
+
+def _checkpoint_cleanup_retry_case(root, rank, world, operator, data, cleanup):
+    local = root / f"local-{rank}"
+    local.mkdir()
+    source = _mapped_source(local, data[operator.view_slice], rank)
+    directory = root / "checkpoint"
+    saved = _checkpoint(directory, 1, rank)
+    attempted = _checkpoint(directory, 2, rank)
+    step = attempted.parent
+    publishing_rank = world - 1
+    publisher = _checkpoint(directory, 2, publishing_rank)
+    leftovers = {}
+    if cleanup in ("publisher", "both"):
+        leftovers[publisher] = PermissionError("injected metadata.tmp unlink failure")
+    if cleanup == "both":
+        leftovers[_checkpoint(directory, 2, 0)] = PermissionError("injected rank-0 rmdir failure")
+
+    def solve(label, iterations=2, **options):
+        output = _mapped_output(operator, local, label)
+        return _solve(operator, source, output, local, label, iterations, **options)
+
+    solve("first", 1, checkpoint_directory=directory)
+    preserved = _tree(saved.parent)
+    if world == 2:
+        dist.barrier()
+    with ExitStack() as stack:
+        original, published = stack.enter_context(_checkpoint_fault(directory, 2, rank, world, "publish"))
+        if attempted in leftovers:
+            operation = "unlink" if rank == publishing_rank else "rmdir"
+            target = attempted / "metadata.tmp" if operation == "unlink" else attempted
+            stack.enter_context(_deny_checkpoint_removal(operation, target, leftovers[attempted]))
+        record = _record_checkpoint_abort(lambda: solve("fault", resume=saved, checkpoint_directory=directory),
+                                          original)
+    record["publication"] = published
+    records = _finish_record(root, rank, record) if world == 2 else [record]
+    expected_publications = [peer == publishing_rank for peer in range(world)]
+    assert [bool(item["publication"]) for item in records] == expected_publications, records
+    if leftovers:
+        _assert_checkpoint_cleanup_errors(records, str(original), leftovers, distributed=world == 2)
+        assert (publisher / "metadata.tmp").is_file()
+        assert set(step.glob("rank-*")) == set(leftovers)
+        assert all(path.is_dir() for path in leftovers)
+    else:
+        _assert_rejected(records, str(original))
+        for item in records:
+            assert item["error"] == "ValueError" and item["message"].startswith("distributed solver agreement failed:")
+            assert item["phases"][-2:] == ["cleanup", "aborted"] and item["parent_cleanup"] == ["cleanup"]
+            assert item["extra_collectives"] == [], records
+        assert not step.exists()
+    assert _tree(saved.parent) == preserved
+    if world == 2:
+        _assert_group_usable(None)
+
+    if leftovers:
+        before_retry = {path: _tree(path) for path in leftovers}
+        with pytest.raises(ValueError, match="already exists"):
+            solve("blocked", resume=saved, checkpoint_directory=directory)
+        assert all(path.is_dir() and _tree(path) == entries for path, entries in before_retry.items())
+        assert _tree(saved.parent) == preserved
+        if world == 2:
+            dist.barrier()
+        if rank == 0:
+            for path in leftovers:
+                shutil.rmtree(path)
+            if not any(step.iterdir()):
+                step.rmdir()
+        if world == 2:
+            dist.barrier()
+
+    reference_dir = root / "uninterrupted"
+    full = solve("full", checkpoint_directory=reference_dir)
+    resumed = solve("resumed", resume=saved, checkpoint_directory=directory)
+    assert resumed.iterations == full.iterations == 2
+    np.testing.assert_allclose(np.load(resumed.volume.path), np.load(full.volume.path), **TOLERANCE)
+    np.testing.assert_allclose(resumed.residual_history, full.residual_history, **TOLERANCE)
+    _assert_checkpoint_matches(_checkpoint(directory, 2, rank), _checkpoint(reference_dir, 2, rank), 2)
+    assert _tree(saved.parent) == preserved
+
+
+def test_single_rank_reports_checkpoint_cleanup_failure_and_requires_manual_removal(tmp_path):
+    operator, data = _matrix_problem(torch.float64)
+    _checkpoint_cleanup_retry_case(tmp_path, 0, 1, operator, data, "publisher")
+
+
+def _publication_cleanup_worker(rank, rendezvous, directory, cleanup):
+    with _parent_group(rank, rendezvous):
+        _, _, data, operator = _real_problem("views")
+        _checkpoint_cleanup_retry_case(Path(directory), rank, 2, operator, data, cleanup)
+
+
+@GLOO
+@pytest.mark.parametrize("cleanup", ["publisher", "both", "clean"])
+def test_two_rank_checkpoint_publication_failure_reports_cleanup_and_allows_retry(tmp_path, cleanup):
+    _run_two(_publication_cleanup_worker, tmp_path, cleanup)
+
+
+def _conflict_cleanup_worker(rank, rendezvous, directory):
+    with _parent_group(rank, rendezvous):
+        root = Path(directory)
+        _, _, data, operator = _real_problem("views")
+        local = root / f"local-{rank}"
+        local.mkdir()
+        source = _mapped_source(local, data[operator.view_slice], rank)
+        output = _mapped_output(operator, local, "fault")
+        directory = root / "checkpoint"
+        leftover = _checkpoint(directory, 1, 1)
+        error = PermissionError("injected peer rank directory removal failure")
+        with ExitStack() as stack:
+            if rank == 1:
+                stack.enter_context(_deny_checkpoint_removal("rmdir", leftover, error))
+            record = _record_checkpoint_abort(
+                lambda: _solve(operator, source, output, local, "fault", 1, checkpoint_directory=directory),
+            )
+        records = _finish_record(root, rank, record)
+        _assert_checkpoint_cleanup_errors(records, "already exists", {leftover: error}, distributed=True)
+        assert leftover.is_dir()
+        _assert_group_usable(None)
+
+
+@GLOO
+def test_two_rank_checkpoint_conflict_preserves_existing_rank_when_peer_cleanup_fails(tmp_path):
+    existing = _checkpoint(tmp_path / "checkpoint", 1, 0)
+    existing.mkdir(parents=True)
+    (existing / "sentinel").write_bytes(b"caller-owned rank\x00\xff")
+    before = _tree(existing)
+    _run_two(_conflict_cleanup_worker, tmp_path)
+    assert existing.is_dir() and _tree(existing) == before
+
+
+@pytest.mark.parametrize("after_removal", ["absent", "directory", "dangling-link"])
+def test_checkpoint_cleanup_checks_whether_rank_path_remains(tmp_path, after_removal):
+    operator, data = _matrix_problem(torch.float64)
+    source = _mapped_source(tmp_path, data, 0)
+    output = _mapped_output(operator, tmp_path, "fault")
+    directory = tmp_path / "checkpoint"
+    target = _checkpoint(directory, 1)
+    rmdir = os.rmdir
+    attempted = []
+
+    def remove(path, *args, **kwargs):
+        if not _is_checkpoint_path(path, target, kwargs.get("dir_fd")):
+            return rmdir(path, *args, **kwargs)
+        attempted.append(path)
+        if after_removal == "directory":
+            return
+        rmdir(path, *args, **kwargs)
+        if after_removal == "absent":
+            raise FileNotFoundError("rank directory already removed")
+        target.symlink_to(tmp_path / "missing")
+
+    with _checkpoint_fault(directory, 1, 0, 1, "publish") as (original, _), _patch_fs("rmdir", remove):
+        if after_removal == "absent":
+            with pytest.raises(OSError) as caught:
+                _solve(operator, source, output, tmp_path, "fault", 1, checkpoint_directory=directory)
+            assert caught.value is original
+        else:
+            with pytest.raises(RuntimeError, match="checkpoint cleanup failed") as caught:
+                _solve(operator, source, output, tmp_path, "fault", 1, checkpoint_directory=directory)
+            assert caught.value.__cause__ is original
+            assert str(original) in str(caught.value) and str(target) in str(caught.value)
+    assert attempted
+    assert target.exists() == (after_removal == "directory")
+    assert target.is_dir() == (after_removal == "directory")
+    assert target.is_symlink() == (after_removal == "dangling-link")
+
+
+def _squared_norm_collectives_worker(rank, rendezvous, directory):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    with _parent_group(rank, rendezvous):
+        _, _, data, operator = _real_problem("views")
+        local = data[operator.view_slice].clone()
+        store = _mapped_source(Path(directory), local, rank)
+        expected = float(data.square().sum())
+        events = []
+        all_reduce, gate = dist.all_reduce, _solver_state.solver_io_phase
+
+        class ScalarReads(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten._local_scalar_dense.default:
+                    events.append("scalar read")
+                return func(*args, **(kwargs or {}))
+
+        def reduce(tensor, *args, **kwargs):
+            result = all_reduce(tensor, *args, **kwargs)
+            events.append("float" if tensor.is_floating_point() else "control")
+            return result
+
+        @contextmanager
+        def observe_gate(*args, **kwargs):
+            with gate(*args, **kwargs):
+                yield
+            events.append("gate completed")
+
+        with mock.patch.object(dist, "all_reduce", reduce), \
+                mock.patch.object(_solver_state, "solver_io_phase", observe_gate), \
+                mock.patch.object(_solver_state, "control_status", wraps=_solver_state.control_status) as status, \
+                mock.patch.object(_solver_state, "preflight", wraps=_solver_state.preflight) as preflight:
+            for return_tensor in (False, True):
+                events.clear()
+                with ScalarReads():
+                    result = _solver_state.squared_norm(operator, local, "rays", 5, return_tensor=return_tensor)
+                if return_tensor:
+                    assert isinstance(result, torch.Tensor) and events == ["float"], events
+                else:
+                    assert isinstance(result, float) and events in (["float"], ["float", "scalar read"]), events
+                np.testing.assert_allclose(float(result), expected, **TOLERANCE)
+                status.assert_not_called()
+                preflight.assert_not_called()
+
+            events.clear()
+            result = _solver_state.squared_norm(operator, store, "rays", 5)
+        assert events[-2:] == ["gate completed", "float"], events
+        assert "control" in events[:-2] and events.count("float") == 1, events
+        np.testing.assert_allclose(result, expected, **TOLERANCE)
+
+
+@GLOO
+def test_two_rank_tensor_squared_norm_skips_io_gate_and_mapped_norm_keeps_it(tmp_path):
+    _run_two(_squared_norm_collectives_worker, tmp_path)
+
+
+def _resident_norm_collectives_worker(rank, rendezvous, directory, solver_name):
+    with _parent_group(rank, rendezvous):
+        _, _, data, operator = _real_problem("views")
+        local = data[operator.view_slice].clone()
+        all_reduce, norm, backproject = dist.all_reduce, solvers.squared_norm, operator.backproject
+        events, norm_controls, cgls_windows = [], [], []
+        backproject_end = None
+
+        def reduce(tensor, *args, **kwargs):
+            if not tensor.is_floating_point():
+                events.append("control")
+            return all_reduce(tensor, *args, **kwargs)
+
+        def observe_backproject(*args, **kwargs):
+            nonlocal backproject_end
+            result = backproject(*args, **kwargs)
+            backproject_end = len(events)
+            return result
+
+        def observe_norm(operator, value, kind, *args, **kwargs):
+            assert isinstance(value, torch.Tensor)
+            start = len(events)
+            result = norm(operator, value, kind, *args, **kwargs)
+            norm_controls.append(events[start:].count("control"))
+            if solver_name == "cgls" and kwargs.get("return_tensor", False):
+                events.append(kind)
+                if kind == "rays" and backproject_end is not None:
+                    cgls_windows.append(events[backproject_end:])
+            return result
+
+        options = dict(CONTROLS, weight=0.) if solver_name == "tv_reconstruction" else CONTROLS
+        with mock.patch.object(dist, "all_reduce", reduce), \
+                mock.patch.object(solvers, "squared_norm", observe_norm), \
+                mock.patch.object(_solver_state, "squared_norm", observe_norm), \
+                mock.patch.object(operator, "backproject", observe_backproject):
+            result = getattr(diffct, solver_name)(operator, local, 2, **options)
+
+        assert result.iterations == 2
+        assert len(norm_controls) >= 2 and not any(norm_controls), norm_controls
+        if solver_name == "cgls":
+            assert cgls_windows == [["volume", "rays"]] * 2, cgls_windows
+
+
+@GLOO
+@pytest.mark.parametrize("solver_name", ["cgls", "sirt", "tv_reconstruction"])
+def test_two_rank_resident_solver_norms_add_no_control_collectives(tmp_path, solver_name):
+    _run_two(_resident_norm_collectives_worker, tmp_path, solver_name)
+
+
+@contextmanager
+def _trace_mapped_iterations(operator):
+    iteration, all_reduce = solvers._cgls_into_iteration, dist.all_reduce
+    traces, between_iterations = [], []
+    current, in_operator = None, False
+
+    def observe_iteration(*args, **kwargs):
+        nonlocal current
+        current = []
+        traces.append(current)
+        try:
+            return iteration(*args, **kwargs)
+        finally:
+            current = None
+
+    def observe_operator(name):
+        operation = getattr(operator, name)
+
+        def observe(*args, **kwargs):
+            nonlocal in_operator
+            previous = in_operator
+            in_operator = True
+            try:
+                result = operation(*args, **kwargs)
+            finally:
+                in_operator = previous
+            if current is not None:
+                current.append(name)
+            return result
+
+        return observe
+
+    def reduce(tensor, *args, **kwargs):
+        if traces and not in_operator:
+            bucket = current if current is not None else between_iterations
+            bucket.append("float" if tensor.is_floating_point() else "control")
+        return all_reduce(tensor, *args, **kwargs)
+
+    with mock.patch.object(solvers, "_cgls_into_iteration", observe_iteration), \
+            mock.patch.object(operator, FORWARD, observe_operator(FORWARD)), \
+            mock.patch.object(operator, BACK, observe_operator(BACK)), \
+            mock.patch.object(dist, "all_reduce", reduce):
+        yield traces, between_iterations
+
+
+def _mapped_collectives_worker(rank, rendezvous, directory):
+    with _parent_group(rank, rendezvous):
+        _, matrix, data, operator = _real_problem("views")
+        root = Path(directory)
+        local = root / f"local-{rank}"
+        local.mkdir()
+        source = _mapped_source(local, data[operator.view_slice], rank)
+        output = _mapped_output(operator, local, "healthy")
+        with _trace_mapped_iterations(operator) as (traces, _):
+            result = _solve(operator, source, output, local, "healthy", 2)
+
+        assert result.iterations == len(traces) == 2 and result.volume is output
+        assert all(trace.count("control") <= 5 for trace in traces), traces
+        expected, history, _ = _cgls_reference(matrix, data.numpy(), 2)
+        expected = expected.reshape(operator.global_volume_shape)[operator.volume_slice]
+        np.testing.assert_allclose(np.load(output.path), expected, **TOLERANCE)
+        np.testing.assert_allclose(result.residual_history, history, **TOLERANCE)
+
+
+@GLOO
+def test_two_rank_mapped_cgls_iteration_uses_at_most_five_control_reductions(tmp_path):
+    _run_two(_mapped_collectives_worker, tmp_path)
+
+
+def _mapped_coalesced_gate_worker(rank, rendezvous, directory, failure_phase):
+    with _parent_group(rank, rendezvous):
+        _, _, data, operator = _real_problem("views")
+        root = Path(directory)
+        local = root / f"local-{rank}"
+        local.mkdir()
+        source = _mapped_source(local, data[operator.view_slice], rank)
+        output = _mapped_output(operator, local, "fault")
+        checkpoint = root / "checkpoint"
+        operation, state = ("write", "p") if failure_phase == "direction-update-p" else ("read", "r")
+        target = local / "fault-work" / f"{state}.npy"
+        io, flush = getattr(diffct.NpyStore, operation), diffct.NpyStore.flush
+        injected, later_flushes, callbacks = [], [], []
+        marker = f"injected {failure_phase} I/O failure"
+
+        def observe_io(store, *args, **kwargs):
+            if rank == 1 and store.path == target and traces and BACK in traces[0] and not injected:
+                injected.append(failure_phase)
+                raise OSError(marker)
+            return io(store, *args, **kwargs)
+
+        def observe_flush(store, *args, **kwargs):
+            if store.path == output.path and traces and BACK in traces[0]:
+                later_flushes.append(True)
+            return flush(store, *args, **kwargs)
+
+        def callback(iteration, residual, volume):
+            callbacks.append(iteration)
+
+        with _trace_mapped_iterations(operator) as (traces, after_failure), \
+                mock.patch.object(diffct.NpyStore, operation, observe_io), \
+                mock.patch.object(diffct.NpyStore, "flush", observe_flush), \
+                mock.patch.object(solvers, "save_checkpoint", wraps=solvers.save_checkpoint) as save:
+            record = _observe_call(lambda: _solve(operator, source, output, local, "fault", 2,
+                                                   checkpoint_directory=checkpoint, callback=callback))
+        records = _finish_record(root, rank, dict(record, traces=traces, injected=injected,
+                                                after_failure=after_failure,
+                                                flushes=later_flushes, saves=save.call_count, callbacks=callbacks))
+        _assert_rejected(records, marker)
+        assert [item["injected"] for item in records] == [[], [failure_phase]], records
+        for item in records:
+            assert len(item["traces"]) == 1 and item["traces"][0].count("float") == 2, records
+            assert "float" not in item["after_failure"], records
+            assert not (item["flushes"] or item["saves"] or item["callbacks"]), records
+        _assert_group_usable(None)
+
+
+@GLOO
+@pytest.mark.parametrize("failure_phase", ["direction-update-p", "residual-norm"])
+def test_two_rank_mapped_cgls_agrees_local_failures_before_residual_reduction(tmp_path, failure_phase):
+    _run_two(_mapped_coalesced_gate_worker, tmp_path, failure_phase)
