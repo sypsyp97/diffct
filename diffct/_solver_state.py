@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import numbers
+import os
 from pathlib import Path
 import shutil
 
@@ -473,22 +474,30 @@ def _cleanup_parent_dirs(created_dirs, world, group, *, local_cleanup_failed=Fal
     return any_cleanup_failed
 
 
+def _format_cleanup_error(caught):
+    detail = str(caught)
+    if (isinstance(caught, OSError) and caught.errno is None
+            and caught.strerror is None and caught.args):
+        message = str(caught.args[0])
+        if message and message not in detail:
+            detail = f"{message} ({detail})"
+    return f"{type(caught).__name__}: {detail}"
+
+
 def _cleanup_rank_dir(rank_dir, rank):
     try:
         shutil.rmtree(rank_dir)
     except FileNotFoundError:
         pass
     except Exception as caught:
-        detail = str(caught)
-        if (isinstance(caught, OSError) and caught.errno is None
-                and caught.strerror is None and caught.args):
-            message = str(caught.args[0])
-            if message and message not in detail:
-                detail = f"{message} ({detail})"
-        return rank, str(rank_dir), f"{type(caught).__name__}: {detail}"
-    if rank_dir.exists() or rank_dir.is_symlink():
-        return rank, str(rank_dir), "rank directory still exists after cleanup"
-    return None
+        return rank, str(rank_dir), _format_cleanup_error(caught)
+    try:
+        os.lstat(rank_dir)
+    except FileNotFoundError:
+        return None
+    except Exception as caught:
+        return rank, str(rank_dir), _format_cleanup_error(caught)
+    return rank, str(rank_dir), "rank directory still exists after cleanup"
 
 
 class _CheckpointAttempt:

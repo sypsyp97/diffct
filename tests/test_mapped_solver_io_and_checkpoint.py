@@ -1491,3 +1491,95 @@ def _mapped_coalesced_gate_worker(rank, rendezvous, directory, failure_phase):
 @pytest.mark.parametrize("failure_phase", ["direction-update-p", "residual-norm"])
 def test_two_rank_mapped_cgls_agrees_local_failures_before_residual_reduction(tmp_path, failure_phase):
     _run_two(_mapped_coalesced_gate_worker, tmp_path, failure_phase)
+
+
+POST_CLEANUP_PERMISSION_ERROR = "injected post-cleanup parent inaccessible"
+
+
+@contextmanager
+def _deny_checkpoint_lookup_after_removal(target, error):
+    rmtree = shutil.rmtree
+    target_name = str(target)
+    removed = False
+    denied_lookups = []
+
+    def remove(path, *args, **kwargs):
+        nonlocal removed
+        result = rmtree(path, *args, **kwargs)
+        if path in (target, target_name):
+            removed = True
+        return result
+
+    def deny_lookup(operation):
+        lookup = getattr(os, operation)
+
+        def lookup_after_removal(path, *args, **kwargs):
+            if removed and path in (target, target_name):
+                denied_lookups.append(operation)
+                raise error
+            return lookup(path, *args, **kwargs)
+
+        return lookup_after_removal
+
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(shutil, "rmtree", remove))
+        for operation in ("stat", "lstat"):
+            stack.enter_context(_patch_fs(operation, deny_lookup(operation)))
+        yield denied_lookups
+
+
+def test_single_rank_checkpoint_reports_post_cleanup_permission_error(tmp_path):
+    operator, data = _matrix_problem(torch.float64)
+    source = _mapped_source(tmp_path, data, 0)
+    output = _mapped_output(operator, tmp_path, "fault")
+    directory = tmp_path / "checkpoint"
+    target = _checkpoint(directory, 1, 0)
+    error = PermissionError(POST_CLEANUP_PERMISSION_ERROR)
+
+    with _checkpoint_fault(directory, 1, 0, 1, "publish") as (original, published), \
+            _deny_checkpoint_lookup_after_removal(target, error) as denied_lookups:
+        record = _record_checkpoint_abort(
+            lambda: _solve(operator, source, output, tmp_path, "fault", 1, checkpoint_directory=directory),
+            original,
+        )
+
+    _assert_checkpoint_cleanup_errors([record], str(original), {target: error}, distributed=False)
+    assert published and denied_lookups
+    with pytest.raises(FileNotFoundError):
+        target.lstat()
+
+
+def _post_cleanup_permission_error_worker(rank, rendezvous, directory):
+    with _parent_group(rank, rendezvous):
+        root = Path(directory)
+        _, _, data, operator = _real_problem("views")
+        local = root / f"local-{rank}"
+        local.mkdir()
+        source = _mapped_source(local, data[operator.view_slice], rank)
+        output = _mapped_output(operator, local, "fault")
+        checkpoint = root / "checkpoint"
+        rank_one_dir = _checkpoint(checkpoint, 1, 1)
+        error = PermissionError(POST_CLEANUP_PERMISSION_ERROR)
+        denied_lookups = []
+
+        with ExitStack() as stack:
+            original, published = stack.enter_context(_checkpoint_fault(checkpoint, 1, rank, 2, "publish"))
+            if rank == 1:
+                denied_lookups = stack.enter_context(_deny_checkpoint_lookup_after_removal(rank_one_dir, error))
+            record = _record_checkpoint_abort(
+                lambda: _solve(operator, source, output, local, "fault", 1, checkpoint_directory=checkpoint),
+                original,
+            )
+
+        records = _finish_record(root, rank, dict(record, published=published, denied_lookups=denied_lookups))
+        _assert_checkpoint_cleanup_errors(records, str(original), {rank_one_dir: error}, distributed=True)
+        assert [bool(item["published"]) for item in records] == [False, True], records
+        assert [bool(item["denied_lookups"]) for item in records] == [False, True], records
+        with pytest.raises(FileNotFoundError):
+            _checkpoint(checkpoint, 1, rank).lstat()
+        _assert_group_usable(None)
+
+
+@GLOO
+def test_two_rank_checkpoint_reports_post_cleanup_permission_error_and_keeps_group_usable(tmp_path):
+    _run_two(_post_cleanup_permission_error_worker, tmp_path)
