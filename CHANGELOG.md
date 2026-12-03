@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Distributed `Projector` construction and calls, and distributed `fbp_into` and
+  `fdk_into`, now reject an exception of any `Exception` class from a detector
+  surface, a `ParameterizedSurface` sampler or a custom store on every rank,
+  instead of only `TypeError`, `ValueError` and `RuntimeError`. Before, one rank
+  raised and its peers waited for the process group timeout. Native
+  `project_into` and `backproject_into` now report a store validation failure
+  on every rank through their geometry layout agreement.
+- Ranks that observe a peer's numerical-stage failure now include the peer's
+  error message in their `RuntimeError`.
+- A single process receives the original exception object from every request
+  validation phase.
+- `cgls_into` creates its zero-fill blocks on the target store's device, so a
+  caller's `torch.set_default_device` (for example `"meta"`) no longer breaks
+  CPU solves.
+
 ## [2.5.3] - 2026-12-02
 
 ### Added
