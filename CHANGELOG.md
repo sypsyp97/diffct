@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a failed load of its index, the documentation search loads the index
+  again on the next query change or focus on the search box, instead of
+  staying unavailable until the page reloads. Semantic search starts when the
+  index load was the only failure. A switch to keyword only while the index
+  loads shows at once and stays in force after the index recovers.
+- Distributed `Projector` construction and calls, and distributed `fbp_into` and
+  `fdk_into`, now reject an exception of any `Exception` class from a detector
+  surface, a `ParameterizedSurface` sampler or a custom store on every rank,
+  instead of only `TypeError`, `ValueError` and `RuntimeError`. Before, one rank
+  raised and its peers waited for the process group timeout. Native
+  `project_into` and `backproject_into` now report a store validation failure
+  on every rank through their geometry layout agreement.
+- Ranks that observe a peer's numerical-stage failure now include the peer's
+  error message in their `RuntimeError`.
+- A single process receives the original exception object from every request
+  validation phase.
+- `cgls_into` creates its zero-fill blocks on the target store's device, so a
+  caller's `torch.set_default_device` (for example `"meta"`) no longer breaks
+  CPU solves.
 - `sirt` and `tv_reconstruction` run the callback before they record history
   entry `k` and publish checkpoint `k`. History, the stop decision and
   checkpoints now describe the volume after the callback, which is the volume

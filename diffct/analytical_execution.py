@@ -125,7 +125,7 @@ class AnalyticalExecution:
                         self.window if self.filter_response is None else None, self.pad_factor,
                         bool(self.short_scan), schema, acquisition,
                         None if self.isocenter is None else tuple(self.isocenter.tolist()))
-        except (ValueError, TypeError, RuntimeError, OSError) as caught:
+        except Exception as caught:
             error = caught
         self.partition.preflight(error, metadata)
         self._admit_native(kwargs.get("view_chunk_size"), kwargs.get("volume_chunk_shape"))
@@ -438,7 +438,7 @@ class AnalyticalExecution:
                 if (isinstance(option, torch.Tensor) and isinstance(output_tensor, torch.Tensor)
                         and _tensor_overlap(option, output_tensor)):
                     raise ValueError("analytical weights and output stores overlap")
-        except (ValueError, TypeError, RuntimeError, OSError) as caught:
+        except Exception as caught:
             error = caught
         self.partition.preflight(error)
         self.source = source

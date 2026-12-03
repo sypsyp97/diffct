@@ -95,6 +95,10 @@ def preflight(error=None, metadata=None, *, process_group=None, world_size=1,
               mismatch="distributed ranks must agree on request metadata"):
     """Reject invalid/disagreeing requests collectively before numerical I/O.
 
+    ``error`` is the local phase's exception or None. With several ranks,
+    every rank raises the mapped class with the first failed rank's message.
+    A single process re-raises ``error`` itself.
+
     Cache only local digest computation. Every call compares current metadata
     across ranks, including calls through different warmed Partition objects.
     """
@@ -125,9 +129,12 @@ def preflight(error=None, metadata=None, *, process_group=None, world_size=1,
                 dist.all_gather_object(results, result, group=process_group)
     failure = next((entry[0] for entry in results if entry[0] is not None), None)
     if failure is not None:
+        if world_size == 1:
+            # No peer needs the error: the caller receives the original object.
+            raise error
         classes = {kind.__name__: kind for kind in (TypeError, ValueError, RuntimeError,
                                                     PermissionError, FileNotFoundError, OSError)}
-        raise classes.get(failure[0], RuntimeError)(failure[1])
+        raise classes.get(failure[0], RuntimeError)(failure[1]) from error
     if any(entry[1] != metadata for entry in results):
         raise ValueError(mismatch)
     if cache is not None and world_size > 1 and changed:
@@ -203,16 +210,25 @@ class Partition:
         """Agree one call's numerical outcome on every parent rank after its last collective.
 
         A rank with a local error re-raises it. The other ranks raise
-        RuntimeError naming the failed global ranks.
+        RuntimeError naming the failed global ranks and their messages.
         """
         if self.world_size > 1:
             flags = [0] * self.world_size
             flags[self.rank] = int(error is not None)
             flags = control_status(flags, process_group=self.process_group, world_size=self.world_size)
             failed = [self.ranks[index] for index, flag in enumerate(flags) if flag]
-            if error is None and failed:
-                raise RuntimeError(f"numerical execution failed on rank{'s' if len(failed) > 1 else ''} "
-                                   + ", ".join(map(str, failed)) + "; every rank of the call raises")
+            if failed:
+                # Only a failed call exchanges messages; a healthy call keeps one control reduction.
+                messages = [None] * self.world_size
+                with torch._C._DisableFuncTorch():
+                    dist.all_gather_object(messages, None if error is None else str(error),
+                                           group=self.process_group)
+                if error is None:
+                    details = "; ".join(f"rank {self.ranks[index]}: {message}"
+                                        for index, message in enumerate(messages) if message is not None)
+                    raise RuntimeError(f"numerical execution failed on rank{'s' if len(failed) > 1 else ''} "
+                                       + ", ".join(map(str, failed))
+                                       + f"; every rank of the call raises ({details})")
         if error is not None:
             raise error
 

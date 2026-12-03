@@ -105,7 +105,7 @@ def models(java, jar, out, large):
                             ("warning", "Invariant FallbackWarning is violated")],
         "Distributed": [("localBudget", "Invariant BudgetAgreement is violated"),
                         ("skipEmpty", "Deadlock reached"), ("skipUntrained", "Deadlock reached"),
-                        ("localError", "Deadlock reached")],
+                        ("localError", "Deadlock reached"), ("narrowCatch", "Deadlock reached")],
         "MemoryEnvelope": [(field, "Invariant DeviceBound is violated")
                            for field in ("work", "copy", "graph", "reduction")]
                           + [("host", "Invariant HostBound is violated"),
