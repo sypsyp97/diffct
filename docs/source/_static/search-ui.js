@@ -375,7 +375,7 @@ function attach({ input, host, mode, maxGroups }) {
     // While semantic search is on, the visitor can always turn it off.
     if (['idle', 'loading', 'ready'].includes(engine.model)) setActions('on', keywordOnly);
     // Screen readers still hear the result count.
-    count.textContent = query && !semanticPending ? `${total} result${total === 1 ? '' : 's'}` : '';
+    count.textContent = query && engine.index && !semanticPending ? `${total} result${total === 1 ? '' : 's'}` : '';
     host.dataset.state = semanticPending ? 'pending' : engine.model;
     status.textContent = text;
   }
@@ -535,10 +535,12 @@ function attach({ input, host, mode, maxGroups }) {
     if (engine.model === 'off') semantic = null;
     const changed = lastModel !== engine.model;
     lastModel = engine.model;
-    // Progress ticks update the status line only, so the list does not flicker.
+    // Progress ticks update the status line only, so the list does not flicker. A model change
+    // while the index loads also updates only the status line and its actions.
     if (!changed && !recovered) renderStatus();
     else if (query && engine.index) renderResults();
     else if (!query) renderEmpty();
+    else renderStatus();
   });
 
   input.addEventListener('input', onInput);

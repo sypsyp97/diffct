@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a failed load of its index, the documentation search loads the index
   again on the next query change or focus on the search box, instead of
   staying unavailable until the page reloads. Semantic search starts when the
-  index load was the only failure.
+  index load was the only failure. A switch to keyword only while the index
+  loads shows at once and stays in force after the index recovers.
 
 ## [2.5.3] - 2026-12-02
 
