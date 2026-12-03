@@ -13,7 +13,6 @@
   <a href="https://pypi.org/project/diffct/"><img src="https://img.shields.io/pypi/v/diffct.svg?style=flat-square&logo=pypi&logoColor=white" alt="PyPI version"></a>
   <a href="https://sypsyp97.github.io/diffct/"><img src="https://img.shields.io/github/actions/workflow/status/sypsyp97/diffct/docs.yml?branch=main&label=docs&style=flat-square" alt="Documentation"></a>
   <a href="https://github.com/sypsyp97/diffct/actions"><img src="https://img.shields.io/github/actions/workflow/status/sypsyp97/diffct/ci.yml?branch=main&label=CI&style=flat-square" alt="CI/CD"></a>
-  <a href="https://musetee.org/playgrounds/diffct.html"><img src="https://img.shields.io/badge/Playground-Interactive_Lab-ea580c?style=flat-square" alt="交互式 Playground"></a>
   <a href="https://deepwiki.com/sypsyp97/diffct"><img src="https://raw.githubusercontent.com/sypsyp97/diffct/main/docs/assets/deepwiki-badge.svg" alt="Ask DeepWiki"></a>
 </p>
 
@@ -32,13 +31,11 @@
   <a href="#实测螺旋-ct">临床 CT</a> ·
   <a href="#多卡扩展">多卡扩展</a> ·
   <a href="#安装">安装</a> ·
+  <a href="https://musetee.org/playgrounds/diffct.html">交互演示</a> ·
   <strong><a href="https://sypsyp97.github.io/diffct/">完整文档</a></strong>
 </p>
 
 > **2.x 版**使用逐视角轨迹。为 1.x 写的代码需要[迁移](https://sypsyp97.github.io/diffct/migration.html)（英文）。本 README 对应源码版本；[Unreleased](https://github.com/sypsyp97/diffct/blob/main/CHANGELOG.md#unreleased) 中列出的功能需要从源码安装。
-
-> [!TIP]
-> **交互式原理 Playground（浏览器免安装）：** 可直接在体模上手画解剖结构，实时对比分片常数 Siddon 裸伴随 `Aᵀy`、FBP、CGLS 与 TV 重建；拖拽旋转 3D 轨迹与柱面曲面探测器（`ParameterizedSurface`）；并亲眼看精确跨面几何 VJP 梯度修复几何失准造成的双边重影伪影 → [**打开交互式 Playground ↗**](https://musetee.org/playgrounds/diffct.html)
 
 ## 算子
 
@@ -150,7 +147,7 @@ print(measurements.shape, estimate.grad.shape)
 
 ## 文档
 
-[快速上手](https://sypsyp97.github.io/diffct/quickstart.html) · [轨迹与几何](https://sypsyp97.github.io/diffct/trajectories.html) · [临床螺旋 CT](https://sypsyp97.github.io/diffct/clinical_helical_example.html) · [Mayo 公开数据集](https://sypsyp97.github.io/diffct/mayo_datasets_example.html) · [多卡执行](https://sypsyp97.github.io/diffct/multi_gpu.html) · [API 参考](https://sypsyp97.github.io/diffct/api.html) · [示例](https://sypsyp97.github.io/diffct/examples.html)（均为英文）
+[快速上手](https://sypsyp97.github.io/diffct/quickstart.html) · [轨迹与几何](https://sypsyp97.github.io/diffct/trajectories.html) · [临床螺旋 CT](https://sypsyp97.github.io/diffct/clinical_helical_example.html) · [Mayo 公开数据集](https://sypsyp97.github.io/diffct/mayo_datasets_example.html) · [多卡执行](https://sypsyp97.github.io/diffct/multi_gpu.html) · [API 参考](https://sypsyp97.github.io/diffct/api.html) · [示例](https://sypsyp97.github.io/diffct/examples.html)（均为英文）· [交互演示](https://musetee.org/playgrounds/diffct.html)（浏览器内运行）
 
 ## 引用
 

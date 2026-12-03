@@ -13,7 +13,6 @@
   <a href="https://pypi.org/project/diffct/"><img src="https://img.shields.io/pypi/v/diffct.svg?style=flat-square&logo=pypi&logoColor=white" alt="PyPI version"></a>
   <a href="https://sypsyp97.github.io/diffct/"><img src="https://img.shields.io/github/actions/workflow/status/sypsyp97/diffct/docs.yml?branch=main&label=docs&style=flat-square" alt="Documentation"></a>
   <a href="https://github.com/sypsyp97/diffct/actions"><img src="https://img.shields.io/github/actions/workflow/status/sypsyp97/diffct/ci.yml?branch=main&label=CI&style=flat-square" alt="CI/CD"></a>
-  <a href="https://musetee.org/playgrounds/diffct.html"><img src="https://img.shields.io/badge/Playground-Interactive_Lab-ea580c?style=flat-square" alt="Interactive Playground"></a>
   <a href="https://deepwiki.com/sypsyp97/diffct"><img src="https://raw.githubusercontent.com/sypsyp97/diffct/main/docs/assets/deepwiki-badge.svg" alt="Ask DeepWiki"></a>
 </p>
 
@@ -32,13 +31,11 @@
   <a href="#measured-helical-ct">Clinical CT</a> ·
   <a href="#multi-gpu-scaling">Scaling</a> ·
   <a href="#installation">Installation</a> ·
+  <a href="https://musetee.org/playgrounds/diffct.html">Playground</a> ·
   <strong><a href="https://sypsyp97.github.io/diffct/">Documentation</a></strong>
 </p>
 
 > **Version 2.x** uses per-view trajectories. Code written for 1.x needs [migration](https://sypsyp97.github.io/diffct/migration.html). This README tracks the source checkout. Features under [Unreleased](https://github.com/sypsyp97/diffct/blob/main/CHANGELOG.md#unreleased) require installation from source.
-
-> [!TIP]
-> **Interactive Mechanism Playground (Browser, Zero Install):** Paint a CT phantom to run live cell-constant Siddon forward/adjoint projection and compare `Aᵀy`, FBP, CGLS, and TV reconstruction, orbit 3D trajectories & curved detectors (`ParameterizedSurface`), and watch exact face-crossing geometry VJP gradients heal misaligned double-edge artifacts → [**Launch Interactive Playground ↗**](https://musetee.org/playgrounds/diffct.html)
 
 ## CT operators
 
@@ -150,7 +147,7 @@ Expected output: `torch.Size([180, 96]) torch.Size([64, 64])`. CPU and Apple Sil
 
 ## Documentation
 
-[Quickstart](https://sypsyp97.github.io/diffct/quickstart.html) · [Trajectories and geometry](https://sypsyp97.github.io/diffct/trajectories.html) · [Clinical helical CT](https://sypsyp97.github.io/diffct/clinical_helical_example.html) · [Mayo public datasets](https://sypsyp97.github.io/diffct/mayo_datasets_example.html) · [Multi-GPU](https://sypsyp97.github.io/diffct/multi_gpu.html) · [API reference](https://sypsyp97.github.io/diffct/api.html) · [Examples](https://sypsyp97.github.io/diffct/examples.html)
+[Quickstart](https://sypsyp97.github.io/diffct/quickstart.html) · [Trajectories and geometry](https://sypsyp97.github.io/diffct/trajectories.html) · [Clinical helical CT](https://sypsyp97.github.io/diffct/clinical_helical_example.html) · [Mayo public datasets](https://sypsyp97.github.io/diffct/mayo_datasets_example.html) · [Multi-GPU](https://sypsyp97.github.io/diffct/multi_gpu.html) · [API reference](https://sypsyp97.github.io/diffct/api.html) · [Examples](https://sypsyp97.github.io/diffct/examples.html) · [Interactive playground](https://musetee.org/playgrounds/diffct.html)
 
 ## Citation
 
