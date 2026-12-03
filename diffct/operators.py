@@ -548,7 +548,8 @@ class Projector:
                 # Validation budgets depend on whether geometry gradients are needed.
                 self._geometry_trainable = bool(self._learnable) or surface_trainable
                 self._validate_surface_geometry(geometry, spec, devices)
-        except (TypeError, ValueError, RuntimeError) as error:
+        except Exception as error:
+            # User surface code may raise any class; every rank must reach preflight.
             validation_error = error
         self._partition.preflight(validation_error, surface_metadata)
         self._geometry_trainable = bool(self._learnable) or surface_trainable
@@ -643,7 +644,7 @@ class Projector:
                 return object()
             return id(surface), tuple((id(value), value._version) for value in values)
 
-    def _agree_geometry_layout(self):
+    def _agree_geometry_layout(self, error=None):
         if not (self._distributed and self.world_size > 1):
             return
         surface = self.detector_surface
@@ -662,7 +663,7 @@ class Projector:
             # every rank must derive the same chunks.
             metadata += (self.volume_chunk_shape, self.view_chunk_size, self.detector_chunk_shape)
         self._partition.preflight(
-            metadata=metadata, cache_key="geometry layout", revision=self._agreement_revision(),
+            error, metadata, cache_key="geometry layout", revision=self._agreement_revision(),
             mismatch="distributed ranks must agree on geometry, trajectory dtypes, surface layout, "
                      "native volume layout and portable chunk hints",
         )
@@ -1117,7 +1118,7 @@ class Projector:
                         else self._geometry_for(device, global_slice, geometry)
                     )
                 shards.append((device, local_slice, staged_geometry))
-        except (TypeError, ValueError, RuntimeError) as failure:
+        except Exception as failure:
             error = failure
         if geometry_spec is not None:
             self._partition.preflight(error)
@@ -1138,7 +1139,7 @@ class Projector:
                     if not (is_project and self.beam in _BEAMS_3D and staged_input.permute(2, 1, 0).is_contiguous()):
                         staged_input = staged_input.contiguous()
                 staged.append((device, staged_input, staged_geometry))
-        except (TypeError, ValueError, RuntimeError) as failure:
+        except Exception as failure:
             error = failure
         if geometry_spec is not None:
             self._partition.preflight(error)
@@ -1279,7 +1280,7 @@ class Projector:
                 error = None
                 try:
                     self._validate_surface_geometry(geometry, geometry_spec, plan.devices, plan)
-                except (TypeError, ValueError, RuntimeError) as failure:
+                except Exception as failure:
                     error = failure
                 self._partition.preflight(error)
             chosen, pilots, cached = self._choose_schedule(source, sink, is_project, geometry, plan, geometry_spec)
@@ -2820,7 +2821,7 @@ class Projector:
                                 (coincident, "source and detector surface pixels must differ"),
                             ])
                             del staged
-        except (TypeError, ValueError, RuntimeError) as failure:
+        except Exception as failure:
             error = failure
         # None must participate too: mixed override/default calls or gradient
         # layouts cannot skip a collective on only one rank.
@@ -2847,22 +2848,22 @@ class Projector:
     def _execute_into(self, value, output, is_project):
         self.last_execution_stats = None
         _reset_snapshot_d2h_bytes(self)
-        if self._reference is not None and self.world_size > 1:
-            error = None
-            try:
-                source, sink = _validate_stores(self, value, output, is_project)
-            except (TypeError, ValueError, RuntimeError, PermissionError) as failure:
-                error = failure
-            self._partition.preflight(error, (is_project, self.dtype),
-                                      cache_key="operator output")
-        else:
+        error, source, sink = None, None, None
+        try:
             source, sink = _validate_stores(self, value, output, is_project)
+        except Exception as failure:
+            if self.world_size == 1:
+                raise
+            error = failure
         if self._reference is not None:
+            if self.world_size > 1:
+                self._partition.preflight(error, (is_project, self.dtype), cache_key="operator output")
             with torch.no_grad():
                 self._reference.into(source, sink, is_project)
             return output
         with torch.no_grad():
-            plan, geometry_spec, geometry = self._prepare_execution(source, is_project, sink)
+            # Native execution carries a store validation error in its first agreement.
+            plan, geometry_spec, geometry = self._prepare_execution(source, is_project, sink, error)
             if (self.world_size == 1 and geometry_spec is not None
                     and geometry_spec.kind == "sampled"):
                 # Caller-owned outputs must stay intact if a later batch is invalid.
@@ -2875,7 +2876,8 @@ class Projector:
         """Alias for :meth:`project`."""
         return self.project(volume, trajectory=trajectory)
 
-    def _prepare_execution(self, tensor, is_project, output_store=None):
+    def _prepare_execution(self, tensor, is_project, output_store=None, error=None):
+        self._agree_geometry_layout(error)
         device = torch.device(getattr(tensor, "device", "cpu"))
         if self.detector_surface is not None:
             # Only eligible full calls need a preliminary snapshot reservation.
@@ -2904,7 +2906,6 @@ class Projector:
         return plan, spec, geometry
 
     def _effective_geometry(self, plan, input_device):
-        self._agree_geometry_layout()
         if self.detector_surface is None:
             if plan is not None:
                 _add_snapshot_d2h_bytes(
@@ -2966,7 +2967,7 @@ class Projector:
                     for value, snapshot in zip(values, snapshots)
                     if value.is_cuda and not snapshot.is_cuda),
             )
-        except (TypeError, ValueError, RuntimeError) as failure:
+        except Exception as failure:
             error = failure
         self._partition.preflight(error, metadata, cache_key="surface snapshot",
                                   revision=self._agreement_revision())

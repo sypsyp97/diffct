@@ -155,7 +155,8 @@ def copy_blocks(source, target, elements):
 def fill_blocks(target, elements):
     for selected in _fragments(tuple(target.shape), elements):
         shape = tuple(part.stop - part.start for part in selected)
-        target.write(selected, torch.zeros(shape, dtype=target.dtype))
+        # An explicit device keeps a caller's torch.set_default_device out of solver state.
+        target.write(selected, torch.zeros(shape, dtype=target.dtype, device=getattr(target, "device", "cpu")))
 
 
 def update_blocks(target, source, factor, elements, scale=1.):

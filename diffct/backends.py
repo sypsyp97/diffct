@@ -589,7 +589,7 @@ class ReferenceProjector:
                     raise ValueError("detector_surface output shape must match the complete detector grids")
                 metadata = (tuple(offsets.shape), str(offsets.dtype))
                 snapshots = (*tuple(value.clone() for value in frames), offsets.to(device="cpu", copy=True))
-        except (TypeError, ValueError, RuntimeError) as failure:
+        except Exception as failure:
             error = failure
         if synchronize:
             owner._partition.preflight(error, metadata, cache_key="portable surface snapshot",
@@ -633,7 +633,7 @@ class ReferenceProjector:
                         views, pixels, device, validate=True, geometry=staged[device],
                     )
                     self._check_rays(origins, directions)
-        except (TypeError, ValueError, RuntimeError) as failure:
+        except Exception as failure:
             error = failure
         if synchronize:
             owner._partition.preflight(error)
