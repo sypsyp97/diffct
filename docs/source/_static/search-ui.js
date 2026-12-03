@@ -70,6 +70,7 @@ function loadIndex() {
       engine.indexError = false;
       // The worker starts only after the index loads, so a model error before now came from a
       // failed index load: start the model.
+      if (engine.model === 'error') startModel();
       emit();
       return engine.index;
     })();
@@ -520,7 +521,7 @@ function attach({ input, host, mode, maxGroups }) {
     // The index loaded after a failed attempt: show the results of the query typed meanwhile.
     const recovered = lastIndexError && !engine.indexError;
     lastIndexError = engine.indexError;
-    if (false && recovered && query) {
+    if (recovered && query) {
       keywordIds = core.keywordSearch(engine.index, query);
       semanticPending = engine.model === 'ready' || engine.model === 'loading';
     }
@@ -538,6 +539,7 @@ function attach({ input, host, mode, maxGroups }) {
     if (!changed && !recovered) renderStatus();
     else if (query && engine.index) renderResults();
     else if (!query) renderEmpty();
+    else renderStatus();
   });
 
   input.addEventListener('input', onInput);
