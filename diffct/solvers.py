@@ -119,6 +119,18 @@ def _after_iteration(operator, checkpoint_directory, states, metadata, completed
     return False
 
 
+def _finish_iteration(operator, callbacks, callback, completed, history, volume, residual_of):
+    """Run the callback, then record the residual of the iterate the next step uses."""
+    residual, stopped = residual_of(), False
+    if callbacks:
+        before = math.sqrt(squared_norm(operator, residual, "rays"))
+        stopped = callback_stop(operator, callback, completed, before, volume)
+        # The callback may change the iterate or the operator in place.
+        residual = residual_of()
+    history.append(math.sqrt(squared_norm(operator, residual, "rays")))
+    return residual, stopped
+
+
 def _init_cgls(operator, data, x0, iterations, rtol, atol):
     x = _initial(operator, data, x0)
     residual = data.clone() if x0 is None else data - operator.project(x)
@@ -221,19 +233,19 @@ def sirt(operator, measurements, iterations=100, *, x0=None, rtol=1e-6, atol=0.,
         states, completed, history, norm, residual = _init_sirt(operator, data, x0, iterations, rtol, atol)
     threshold, stopped = atol + rtol * norm, False
     while completed < iterations and history[-1] > threshold:
-        # A callback may change either the iterate or the operator after history.
-        if callbacks or residual is None:
+        if residual is None:
             residual = data - operator.project(states["x"])
         states["x"].add_(states["column"] * operator.backproject(states["row"] * residual), alpha=relaxation)
         if nonnegative:
             states["x"].clamp_(min=0)
         completed += 1
-        residual = data - operator.project(states["x"])
-        history.append(math.sqrt(squared_norm(operator, residual, "rays")))
-        stopped = _after_iteration(
-            operator, checkpoint_directory, states, metadata, completed, history, norm,
-            1048576, callbacks, callback, states["x"],
+        residual, stopped = _finish_iteration(
+            operator, callbacks, callback, completed, history, states["x"],
+            lambda: data - operator.project(states["x"]),
         )
+        if checkpoint_directory is not None:
+            save_checkpoint(operator, checkpoint_directory, states, metadata, completed, history,
+                            norm, 1048576)
         if stopped:
             break
     converged, reason = _status(history[-1], threshold, stopped)
@@ -276,7 +288,7 @@ def tv_reconstruction(operator, measurements, iterations=100, weight=1., lr=.1, 
     threshold, stopped = atol + rtol * norm, False
     ray_count = scalar_sum(operator, data.numel(), "rays")
     while completed < iterations and history[-1] > threshold:
-        if callbacks or residual is None:
+        if residual is None:
             residual = operator.project(x) - data
         gradient = operator.backproject(residual) / max(ray_count, 1)
         if weight:
@@ -289,14 +301,14 @@ def tv_reconstruction(operator, measurements, iterations=100, weight=1., lr=.1, 
         optimizer.step()
         x.clamp_(min=0)
         completed += 1
-        residual = operator.project(x) - data
-        history.append(math.sqrt(squared_norm(operator, residual, "rays")))
-        states = ({**optimizer.state[x], "x": x, "step": optimizer.state[x]["step"].reshape(1)}
-                  if checkpoint_directory is not None else None)
-        stopped = _after_iteration(
-            operator, checkpoint_directory, states, metadata, completed, history, norm,
-            1048576, callbacks, callback, x.detach(),
+        residual, stopped = _finish_iteration(
+            operator, callbacks, callback, completed, history, x.detach(),
+            lambda: operator.project(x) - data,
         )
+        if checkpoint_directory is not None:
+            states = {**optimizer.state[x], "x": x, "step": optimizer.state[x]["step"].reshape(1)}
+            save_checkpoint(operator, checkpoint_directory, states, metadata, completed, history,
+                            norm, 1048576)
         if stopped:
             break
     converged, reason = _status(history[-1], threshold, stopped)

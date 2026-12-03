@@ -1,5 +1,6 @@
 """Numerical CGLS with mapped working state and rectangular block updates."""
 
+import hashlib
 import json
 import math
 import numbers
@@ -10,6 +11,7 @@ import torch
 import torch.distributed as dist
 
 from diffct import NpyStore, TensorStore
+from diffct.backends import ReferenceProjector
 from diffct.chunking import _allocation_bytes, _native_segments, _reservation_bytes
 from diffct.pipeline import _fragments
 from diffct.streaming import _validate_stores
@@ -152,36 +154,83 @@ def _solver_capacity(operator, measurements, block_elements, output_device, *, s
     )
 
 
-def _checkpoint_metadata(operator):
+def _measurement_digest(source, elements):
+    """SHA-256 of the exact measurement values, reading at most ``elements`` values at a time."""
+    digest = hashlib.sha256(json.dumps((list(source.shape), str(source.dtype))).encode())
+    for selected in _fragments(tuple(source.shape), elements):
+        digest.update(source.read(selected).detach().to(device="cpu").numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _geometry_digest(operator, elements):
+    """SHA-256 of the physical rays that the operator traces, one view and pixel batch at a time."""
+    reference = ReferenceProjector(operator, validate=False)
+    geometry = reference._snapshot_geometry()
+    description = json.dumps((operator._n_views, list(operator.detector_shape), str(operator.dtype))).encode()
+    origins_digest, directions_digest = hashlib.sha256(description), hashlib.sha256(description)
+    pixels_per_batch = max(1, elements // len(operator.global_volume_shape))
+    for view in range(operator._n_views):
+        for pixels in _fragments(tuple(operator.detector_shape), pixels_per_batch):
+            origins, directions, _ = reference._rays(slice(view, view + 1), pixels, torch.device("cpu"),
+                                                      validate=True, geometry=geometry)
+            # Separate streams keep row-major ray order for any block size.
+            origins_digest.update(origins.detach().contiguous().numpy().tobytes())
+            directions_digest.update(directions.detach().contiguous().numpy().tobytes())
+    return [origins_digest.hexdigest(), directions_digest.hexdigest()]
+
+
+def _checkpoint_metadata(operator, source, elements):
+    # Schema 2 binds measurement values and rays; resume rejects schema 1.
     return dict(
-        schema_version=1, global_volume_shape=list(operator.global_volume_shape),
+        schema_version=2, global_volume_shape=list(operator.global_volume_shape),
         local_volume_shape=list(operator.volume_shape),
         volume_slice=[[part.start, part.stop] for part in operator.volume_slice],
         partition=operator.partition, rank=operator.rank, world_size=operator.world_size,
         beam=operator.beam, voxel_spacing=operator.voxel_spacing,
         detector_spacing=list(operator.detector_spacing), detector_shape=list(operator.detector_shape),
         projection_shape=list(operator.projection_shape), dtype="float32",
+        measurements=_measurement_digest(source, elements), geometry=_geometry_digest(operator, elements),
     )
+
+
+def _bound_metadata(operator, source, elements, checkpoint_directory, resume):
+    """Checkpoint metadata, or None when the call neither writes nor resumes a checkpoint."""
+    if checkpoint_directory is not None or resume is not None:
+        return _checkpoint_metadata(operator, source, elements)
+    return None
+
+
+def _check_saved_metadata(saved, metadata):
+    if any(saved.get(name) != value for name, value in metadata.items()
+           if name not in ("measurements", "geometry")):
+        raise ValueError("checkpoint resume metadata does not match partition, ownership, shape, dtype or scan")
+    if saved.get("measurements") != metadata["measurements"]:
+        raise ValueError("checkpoint measurements do not match the supplied measurement values")
+    if saved.get("geometry") != metadata["geometry"]:
+        raise ValueError("checkpoint geometry does not match the supplied trajectory or detector surface")
+
+
+def _saved_states(directory, metadata):
+    states = {name: NpyStore(directory / f"{name}.npy", mode="r") for name in ("x", "s", "p", "r", "q")}
+    for name, store in states.items():
+        shape = metadata["local_volume_shape"] if name in ("x", "s", "p") else metadata["projection_shape"]
+        if tuple(store.shape) != tuple(shape) or store.dtype != torch.float32:
+            raise ValueError("checkpoint state shape or dtype does not match resume metadata")
+    return states
 
 
 def _resume_states(directory, metadata, iterations):
     directory = Path(directory).resolve()
     with (directory / "metadata.json").open(encoding="utf-8") as file:
         saved = json.load(file)
-    if any(saved.get(name) != value for name, value in metadata.items()):
-        raise ValueError("checkpoint resume metadata does not match partition, ownership, shape, dtype or scan")
+    _check_saved_metadata(saved, metadata)
     completed = _count(saved.get("iteration"), "checkpoint iteration")
     gamma = saved.get("gamma")
     if not isinstance(gamma, (float, int)) or not math.isfinite(gamma) or gamma < 0:
         raise ValueError("checkpoint gamma must be finite and nonnegative")
     if completed > iterations:
         raise ValueError("target iterations are below the completed resume iteration")
-    states = {name: NpyStore(directory / f"{name}.npy", mode="r") for name in ("x", "s", "p", "r", "q")}
-    for name, store in states.items():
-        shape = metadata["local_volume_shape"] if name in ("x", "s", "p") else metadata["projection_shape"]
-        if tuple(store.shape) != tuple(shape) or store.dtype != torch.float32:
-            raise ValueError("checkpoint state shape or dtype does not match resume metadata")
-    return completed, float(gamma), states
+    return completed, float(gamma), _saved_states(directory, metadata)
 
 
 def _checkpoint(directory, states, metadata, iteration, gamma, elements):
@@ -214,7 +263,7 @@ def cgls_into(operator, measurements, output, iterations, *, workspace,
     iterations = _count(iterations, "iterations")
     block_elements = _count(block_elements, "block_elements", positive=True)
     source, x = _validate_stores(operator, measurements, output, False)
-    metadata = _checkpoint_metadata(operator)
+    metadata = _bound_metadata(operator, source, block_elements, checkpoint_directory, resume)
     saved = _resume_states(resume, metadata, iterations) if resume is not None else None
     directory = Path(workspace).resolve()
     if directory.exists():

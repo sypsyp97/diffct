@@ -293,10 +293,24 @@ iterate. `callback(iteration, residual, volume)` runs after each completed step;
 return `False` to stop. Inputs and optional `x0` are preserved. Solves detach
 their numerical state from autograd.
 Without a callback, SIRT and TV reuse the residual of the previous history
-entry for the next update, which saves one projection per iteration. With a
-callback, and after a resume, they recompute the residual because the callback
-can change the volume or the operator. CGLS reads its two scalar norms of an
-iteration together.
+entry for the next update, which saves one projection per iteration. After a
+resume, the first update recomputes the residual. CGLS reads its two scalar
+norms of an iteration together.
+
+For SIRT and TV, the callback can change the volume in place or change the
+operator. Iteration `k` runs in this order: update, then
+`callback(k, residual, volume)`, then history entry `k`, then checkpoint `k`.
+The `residual` argument is `||y - A x||` of the volume that the callback
+receives. After the callback, the solver projects the volume again. History
+entry `k` is that post-callback residual, and the next update uses it. The
+stop decision after iteration `k` uses history entry `k`. Thus
+`residual_history[-1]` is the residual of the returned volume, also when the
+callback returns `False`. Checkpoint `k` stores the post-callback volume and
+the history up to entry `k`. When the callback raises, the solve raises and
+does not publish checkpoint `k`; checkpoint `k - 1` stays valid. SIRT computes
+its row and column normalizers once per solve and does not recompute them
+after a callback. TV keeps its Adam moments when the callback changes the
+volume. CGLS callbacks stay read-only and run after checkpoint `k`.
 
 ```python
 from diffct import cgls, sirt, tv_reconstruction
