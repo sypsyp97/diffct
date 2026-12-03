@@ -31,6 +31,7 @@
   <a href="#measured-helical-ct">Clinical CT</a> ·
   <a href="#multi-gpu-scaling">Scaling</a> ·
   <a href="#installation">Installation</a> ·
+  <a href="https://musetee.org/playgrounds/diffct.html">Playground</a> ·
   <strong><a href="https://sypsyp97.github.io/diffct/">Documentation</a></strong>
 </p>
 
@@ -146,7 +147,7 @@ Expected output: `torch.Size([180, 96]) torch.Size([64, 64])`. CPU and Apple Sil
 
 ## Documentation
 
-[Quickstart](https://sypsyp97.github.io/diffct/quickstart.html) · [Trajectories and geometry](https://sypsyp97.github.io/diffct/trajectories.html) · [Clinical helical CT](https://sypsyp97.github.io/diffct/clinical_helical_example.html) · [Mayo public datasets](https://sypsyp97.github.io/diffct/mayo_datasets_example.html) · [Multi-GPU](https://sypsyp97.github.io/diffct/multi_gpu.html) · [API reference](https://sypsyp97.github.io/diffct/api.html) · [Examples](https://sypsyp97.github.io/diffct/examples.html)
+[Quickstart](https://sypsyp97.github.io/diffct/quickstart.html) · [Trajectories and geometry](https://sypsyp97.github.io/diffct/trajectories.html) · [Clinical helical CT](https://sypsyp97.github.io/diffct/clinical_helical_example.html) · [Mayo public datasets](https://sypsyp97.github.io/diffct/mayo_datasets_example.html) · [Multi-GPU](https://sypsyp97.github.io/diffct/multi_gpu.html) · [API reference](https://sypsyp97.github.io/diffct/api.html) · [Examples](https://sypsyp97.github.io/diffct/examples.html) · [Interactive playground](https://musetee.org/playgrounds/diffct.html)
 
 ## Citation
 

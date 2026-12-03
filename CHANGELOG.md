@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a failed load of its index, the documentation search loads the index
+  again on the next query change or focus on the search box, instead of
+  staying unavailable until the page reloads. Semantic search starts when the
+  index load was the only failure. A switch to keyword only while the index
+  loads shows at once and stays in force after the index recovers.
 - Distributed `Projector` construction and calls, and distributed `fbp_into` and
   `fdk_into`, now reject an exception of any `Exception` class from a detector
   surface, a `ParameterizedSurface` sampler or a custom store on every rank,
