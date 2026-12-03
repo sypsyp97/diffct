@@ -49,6 +49,10 @@ const engine = {
 
 function emit() { engine.listeners.forEach((f) => f()); }
 
+/**
+ * Load the index once per page. Callers share an attempt in flight. A failed attempt is not kept:
+ * the next call, which comes only from a user action, starts a new one.
+ */
 function loadIndex() {
   if (!engine.indexPromise) {
     engine.indexPromise = (async () => {
@@ -63,10 +67,14 @@ function loadIndex() {
         get('search-vectors.bin').then((r) => r.arrayBuffer()),
       ]);
       engine.index = core.createIndex(chunks, meta, vectors);
+      engine.indexError = false;
+      // The worker starts only after the index loads, so a model error before now came from a
+      // failed index load: start the model.
+      if (engine.model === 'error') startModel();
       emit();
       return engine.index;
     })();
-    engine.indexPromise.catch(() => { engine.indexError = true; emit(); });
+    engine.indexPromise.catch(() => { engine.indexPromise = null; engine.indexError = true; emit(); });
   }
   return engine.indexPromise;
 }
@@ -174,7 +182,13 @@ function startModel() {
   emit();
   loadIndex().then((index) => {
     if (engine.model === 'loading' && !engine.worker) spawnWorker(index, false);
-  }).catch(() => { engine.model = 'error'; emit(); });
+  }).catch(() => {
+    // Semantic search turned off while the index loaded stays off: a later index load starts
+    // only a model in the error state.
+    if (engine.model !== 'loading') return;
+    engine.model = 'error';
+    emit();
+  });
 }
 
 function stopModel() {
@@ -503,7 +517,15 @@ function attach({ input, host, mode, maxGroups }) {
 
   // The model becomes ready while a query waits: run it now.
   let lastModel = engine.model;
+  let lastIndexError = engine.indexError;
   engine.listeners.add(() => {
+    // The index loaded after a failed attempt: show the results of the query typed meanwhile.
+    const recovered = lastIndexError && !engine.indexError;
+    lastIndexError = engine.indexError;
+    if (recovered && query) {
+      keywordIds = core.keywordSearch(engine.index, query);
+      semanticPending = engine.model === 'ready' || engine.model === 'loading';
+    }
     if (lastModel !== 'ready' && engine.model === 'ready' && query && !semantic) {
       semanticPending = true;
       runSemantic(ticket);
@@ -514,7 +536,7 @@ function attach({ input, host, mode, maxGroups }) {
     const changed = lastModel !== engine.model;
     lastModel = engine.model;
     // Progress ticks update the status line only, so the list does not flicker.
-    if (!changed) renderStatus();
+    if (!changed && !recovered) renderStatus();
     else if (query && engine.index) renderResults();
     else if (!query) renderEmpty();
   });
