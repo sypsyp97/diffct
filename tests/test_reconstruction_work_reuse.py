@@ -41,8 +41,8 @@ def _mutate(kind, volume, matrix):
             matrix.mul_(1.13)
 
 
-def _reference(name, matrix, data, iterations, x0=None, mutation=None):
-    """Independent matrix recurrence; mutable callbacks run after history."""
+def _reference(name, matrix, data, iterations, x0=None, callback=None):
+    """Update the matrix iterate, run the callback, then record the resulting residual."""
     matrix, data = matrix.clone(), data.flatten()
     x = torch.zeros((2, 3), dtype=data.dtype) if x0 is None else x0.clone()
     if name == "sirt":
@@ -66,10 +66,11 @@ def _reference(name, matrix, data, iterations, x0=None, mutation=None):
             optimizer.step()
             with torch.no_grad():
                 x.clamp_(min=0)
-        history.append(torch.linalg.vector_norm(matrix @ x.detach().flatten() - data).item())
         snapshots.append(x.detach().clone())
-        if iteration == 1:
-            _mutate(mutation, x, matrix)
+        if callback is not None:
+            residual_before = torch.linalg.vector_norm(matrix @ x.detach().flatten() - data).item()
+            callback(iteration, residual_before, x, matrix)
+        history.append(torch.linalg.vector_norm(matrix @ x.detach().flatten() - data).item())
     return x.detach(), history, snapshots
 
 
@@ -93,7 +94,14 @@ def test_numerical_solver_reuses_completed_residual(name, warm_start):
 def test_solver_recomputes_after_callback_mutates_volume_or_operator(name, mutation):
     operator, data = _problem()
     x0 = torch.full(operator.volume_shape, .25, dtype=data.dtype)
-    expected, history, snapshots = _reference(name, operator.matrix, data, 3, x0, mutation)
+    callback_residuals = []
+
+    def reference_callback(iteration, residual_before, volume, matrix):
+        callback_residuals.append(residual_before)
+        if iteration == 1:
+            _mutate(mutation, volume, matrix)
+
+    expected, history, snapshots = _reference(name, operator.matrix, data, 3, x0, reference_callback)
     observed = []
 
     def callback(iteration, residual, volume):
@@ -106,7 +114,7 @@ def test_solver_recomputes_after_callback_mutates_volume_or_operator(name, mutat
     torch.testing.assert_close(result.volume, expected, rtol=1e-11, atol=1e-12)
     np.testing.assert_allclose(result.residual_history, history, rtol=1e-11, atol=1e-12)
     assert [item[0] for item in observed] == [1, 2, 3]
-    for (_, residual, volume), expected_residual, expected_volume in zip(observed, history[1:], snapshots):
+    for (_, residual, volume), expected_residual, expected_volume in zip(observed, callback_residuals, snapshots):
         assert residual == pytest.approx(expected_residual, rel=1e-11, abs=1e-12)
         torch.testing.assert_close(volume, expected_volume, rtol=1e-11, atol=1e-12)
 

@@ -9,6 +9,7 @@ tests. No complete-array conversion is permitted for numerical disk state.
 
 from contextlib import ExitStack
 import builtins
+from dataclasses import replace
 from datetime import timedelta
 from functools import lru_cache
 import gc
@@ -579,7 +580,7 @@ def test_checkpoints_save_completed_bounded_states_and_resume_to_total_target(be
     assert metadata["gamma"] == pytest.approx(reference[1]["gamma"], rel=2e-3)
     assert tuple(metadata["global_volume_shape"]) == tuple(metadata["local_volume_shape"]) == case.shape
     assert metadata["partition"] == "views" and metadata["rank"] == 0 and metadata["world_size"] == 1
-    assert metadata["schema_version"] == 1 and metadata["dtype"] == "float32"
+    assert metadata["schema_version"] != 1 and metadata["dtype"] == "float32"
     assert metadata["volume_slice"] == [[0, size] for size in case.shape]
     assert tuple(metadata["detector_shape"]) == case.detector
     assert tuple(metadata["projection_shape"]) == case.sino_shape
@@ -593,18 +594,42 @@ def test_checkpoints_save_completed_bounded_states_and_resume_to_total_target(be
         np.testing.assert_allclose(values.ravel(), reference[1][name], rtol=2e-3, atol=3e-4)
         assert ("flush", str(path.resolve())) in io, "checkpoint state not flushed"
     resumed = _SolverStore(torch.full(case.shape, float("nan")))
+    identical_source = _SolverStore(measurements.clone(), writable=False)
     with _SolverAllocations(BLOCK, forbid_full=(case.shape, case.sino_shape), native=observed.native), \
             _numpy_blocks(BLOCK), _npy_io(io, operator=observed):
-        function(observed, source, resumed, 5, workspace=tmp_path / "resumed", block_elements=BLOCK, resume=checkpoint)
+        function(observed, identical_source, resumed, 5, workspace=tmp_path / "resumed",
+                 block_elements=BLOCK, resume=checkpoint)
     _close(resumed.tensor, reference[-1]["x"].reshape(case.shape), rtol=2e-3, atol=5e-4)
     assert len([name for name, _ in observed.calls if name == "project_into"]) == 5
     with _rejection("iteration|target|resume|completed"):
         function(operator, source, _SolverStore(torch.zeros(case.shape)), 1,
                  workspace=tmp_path / "too-early", block_elements=BLOCK, resume=checkpoint)
+
+    changed_measurements = measurements.clone()
+    changed_measurements[(0,) * measurements.ndim] += 1
+    rays, center, horizontal, *other_axes = case.trajectory
+    shifted_case = replace(case, trajectory=(rays, center + 0.25 * horizontal, horizontal, *other_axes))
+    shifted_operator = _projector(shifted_case, volume_chunk_shape=operator.volume_chunk_shape,
+                                  detector_chunk_shape=operator.detector_chunk_shape,
+                                  view_chunk_size=operator.view_chunk_size)
+    for mismatch, resume_operator, resume_source in (
+        ("measurement", operator, _SolverStore(changed_measurements, writable=False)),
+        ("geometry", shifted_operator, source),
+    ):
+        workspace = tmp_path / f"changed-{mismatch}"
+        invalid_output = _SolverStore(torch.full(case.shape, float("nan")))
+        before = len(io)
+        with _npy_io(io), pytest.raises(ValueError, match=rf"(?i){mismatch}"):
+            function(resume_operator, resume_source, invalid_output, 5, workspace=workspace,
+                     block_elements=BLOCK, resume=checkpoint)
+        assert not invalid_output.writes and torch.isnan(invalid_output.tensor).all()
+        assert not workspace.exists()
+        assert not any(method == "write" for method, _ in io[before:])
+
     # This metadata change is an actual incompatible checkpoint, not mocked I/O.
     metadata_path = next(path for path, data in candidates if data["iteration"] == 2)
     original_metadata = metadata_path.read_text()
-    alternatives = {"schema_version": 2, "partition": "space", "dtype": "float64", "rank": 1, "world_size": 2,
+    alternatives = {"schema_version": 1, "partition": "space", "dtype": "float64", "rank": 1, "world_size": 2,
                     "beam": "fan" if beam == "parallel" else "parallel", "voxel_spacing": case.spacing * 1.2,
                     "detector_spacing": [value * 1.2 for value in case.pitch],
                     "global_volume_shape": [case.shape[0] + 1, *case.shape[1:]],
