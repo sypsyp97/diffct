@@ -185,6 +185,7 @@ function startModel() {
   }).catch(() => {
     // Semantic search turned off while the index loaded stays off: a later index load starts
     // only a model in the error state.
+    if (engine.model !== 'loading') return;
     engine.model = 'error';
     emit();
   });
