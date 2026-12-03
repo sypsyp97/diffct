@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cgls_into` creates its zero-fill blocks on the target store's device, so a
   caller's `torch.set_default_device` (for example `"meta"`) no longer breaks
   CPU solves.
+- `sirt` and `tv_reconstruction` run the callback before they record history
+  entry `k` and publish checkpoint `k`. History, the stop decision and
+  checkpoints now describe the volume after the callback, which is the volume
+  that the solve continues from and returns. Projection counts per iteration
+  are unchanged, except that the first iteration after a resume with a
+  callback does one more projection.
+- The example `examples/_block_cgls.py` binds measurement values, trajectory
+  and detector rays into its checkpoint metadata. Resume with different
+  measurements or geometry raises `ValueError` before any write. Checkpoints
+  from earlier versions of the example are rejected.
 
 ## [2.5.3] - 2026-12-02
 
