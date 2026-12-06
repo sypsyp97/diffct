@@ -7,37 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.4] - 2026-12-06
+
 ### Fixed
 
-- After a failed load of its index, the documentation search loads the index
-  again on the next query change or focus on the search box, instead of
-  staying unavailable until the page reloads. Semantic search starts when the
-  index load was the only failure. A switch to keyword only while the index
-  loads shows at once and stays in force after the index recovers.
 - Distributed `Projector` construction and calls, and distributed `fbp_into` and
   `fdk_into`, now reject an exception of any `Exception` class from a detector
   surface, a `ParameterizedSurface` sampler or a custom store on every rank,
   instead of only `TypeError`, `ValueError` and `RuntimeError`. Before, one rank
   raised and its peers waited for the process group timeout. Native
   `project_into` and `backproject_into` now report a store validation failure
-  on every rank through their geometry layout agreement.
+  on every rank through their geometry layout agreement
+  ([#96](https://github.com/sypsyp97/diffct/pull/96)).
 - Ranks that observe a peer's numerical-stage failure now include the peer's
-  error message in their `RuntimeError`.
-- A single process receives the original exception object from every request
-  validation phase.
+  error message in their `RuntimeError`, and a single process receives the
+  original exception object from every request validation phase
+  ([#96](https://github.com/sypsyp97/diffct/pull/96)).
 - `cgls_into` creates its zero-fill blocks on the target store's device, so a
   caller's `torch.set_default_device` (for example `"meta"`) no longer breaks
-  CPU solves.
+  CPU solves ([#96](https://github.com/sypsyp97/diffct/pull/96)).
 - `sirt` and `tv_reconstruction` run the callback before they record history
   entry `k` and publish checkpoint `k`. History, the stop decision and
   checkpoints now describe the volume after the callback, which is the volume
   that the solve continues from and returns. Projection counts per iteration
   are unchanged, except that the first iteration after a resume with a
-  callback does one more projection.
+  callback does one more projection
+  ([#97](https://github.com/sypsyp97/diffct/pull/97)).
 - The example `examples/_block_cgls.py` binds measurement values, trajectory
   and detector rays into its checkpoint metadata. Resume with different
   measurements or geometry raises `ValueError` before any write. Checkpoints
-  from earlier versions of the example are rejected.
+  from earlier versions of the example are rejected
+  ([#97](https://github.com/sypsyp97/diffct/pull/97)).
+- After a failed load of its index, the documentation search loads the index
+  again on the next query change or focus on the search box, instead of
+  staying unavailable until the page reloads. Semantic search starts when the
+  index load was the only failure. A switch to keyword only while the index
+  loads shows at once and stays in force after the index recovers
+  ([#95](https://github.com/sypsyp97/diffct/pull/95)).
+
+### Documentation
+
+- Linked the interactive browser playground from the English and Chinese
+  READMEs ([#94](https://github.com/sypsyp97/diffct/pull/94)).
+- Documented SIRT and TV callback ordering, history, checkpointing and
+  normalizer/optimizer-moment semantics in `docs/EXECUTION.md`, and added TLA+
+  protocol coverage for solver callbacks and distributed narrow-catch failures
+  ([#96](https://github.com/sypsyp97/diffct/pull/96),
+  [#97](https://github.com/sypsyp97/diffct/pull/97)).
 
 ## [2.5.3] - 2026-12-02
 
