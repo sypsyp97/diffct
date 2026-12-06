@@ -14,8 +14,8 @@ authors:
     given-names: Yipeng
     email: yipeng.sun@fau.de
     alias: sypsyp97
-version: 2.5.3
-date-released: "2026-12-02"
+version: 2.5.4
+date-released: "2026-12-06"
 license: Apache-2.0
 repository-code: "https://github.com/sypsyp97/diffct"
 url: "https://sypsyp97.github.io/diffct/"
